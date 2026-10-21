@@ -20,6 +20,10 @@ web/
 │   ├── messages.html
 │   ├── settings.html
 │   ├── alerts.html
+│   ├── search.html / qa.html
+│   ├── _message_hits.html      # 搜索和问答共用的消息命中列表
+│   ├── _summary_status_card.html
+│   ├── _qa_result.html
 │   └── help.html
 └── static/          # 静态资源
 ```
@@ -49,7 +53,14 @@ web/
 | POST | `/summary/debug-curl` | 生成调试 curl |
 | GET | `/api/context/{window_id}` | 获取上下文消息 |
 | POST | `/api/context/fetch-telegram` | 从 TG 拉取上下文 |
-| GET | `/alerts` | 告警列表 |
+| GET | `/alerts` | 告警列表（`read=all/unread/read`、`group_id` 筛选） |
+| POST | `/alerts/{id}/read` | 单条标为已读 |
+| POST | `/alerts/read-all` | 全部（或指定群）标为已读 |
+| POST | `/groups/{id}/alerts` | 保存单群告警规则 |
+| GET | `/messages/export` | 原始消息导出（`format=md/json`，日期范围、群组、发送者） |
+| GET | `/search` | 全文搜索 |
+| GET | `/qa` | 历史问答页 |
+| POST | `/qa` | 检索 + LLM 作答，返回 HTMX 片段 |
 
 ## 依赖
 

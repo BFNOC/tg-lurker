@@ -68,6 +68,34 @@
         </div>
     </form>
 
+    <details class="export-panel">
+        <summary>导出原始消息</summary>
+        <form method="get" action="/messages/export" class="export-form">
+            <div class="form-group">
+                <label for="export_from">起始日期</label>
+                <input id="export_from" name="date_from" type="date" value="{{ selected_date }}">
+            </div>
+            <div class="form-group">
+                <label for="export_to">结束日期</label>
+                <input id="export_to" name="date_to" type="date" value="{{ selected_date }}">
+            </div>
+            <div class="form-group">
+                <label for="export_sender">发送者</label>
+                <input id="export_sender" name="sender" type="text" placeholder="名字或 ID，可留空">
+            </div>
+            <input type="hidden" name="group_id" value="{{ selected_group }}">
+            <div class="form-group">
+                <label for="export_format">格式</label>
+                <select id="export_format" name="format">
+                    <option value="md">Markdown</option>
+                    <option value="json">JSON</option>
+                </select>
+            </div>
+            <button type="submit" class="btn btn-sm">下载</button>
+        </form>
+        <div class="form-hint">按当前群组筛选导出；单次最多 100000 条。</div>
+    </details>
+
     {% if total > 0 %}
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;padding:8px 0;border-bottom:1px solid var(--border);">
         <span style="font-size:12px;color:var(--text-muted);font-weight:700;">
@@ -85,7 +113,7 @@
 
     <div class="msg-list">
         {% for m in messages %}
-        <div class="msg-row">
+        <div class="msg-row{% if focus_msg == m.message_id %} msg-focus{% endif %}" id="m-{{ m.group_id }}-{{ m.message_id }}">
             <div class="msg-left">
                 <span class="msg-sender">{{ m.sender_name or "?" }}</span>
                 <span class="msg-group-tag">{{ m.group_name }}</span>
@@ -244,6 +272,34 @@
     @media (max-width: 640px) {
         .msg-left { width: 70px; }
         .msg-row { gap: 8px; padding: 6px 4px; }
+    }
+    .export-panel {
+        margin-bottom: 16px;
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--bg-raised);
+    }
+    .export-panel summary {
+        cursor: pointer;
+        font-size: 13px;
+        font-weight: 700;
+        color: var(--text-secondary);
+    }
+    .export-form {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(120px, 1fr)) auto;
+        gap: 12px;
+        align-items: end;
+        margin-top: 12px;
+    }
+    .export-form .form-group { margin-bottom: 0; }
+    @media (max-width: 760px) {
+        .export-form { grid-template-columns: 1fr; }
+    }
+    .msg-row.msg-focus {
+        background: color-mix(in srgb, var(--accent) 14%, transparent);
+        box-shadow: inset 3px 0 0 var(--accent);
     }
 </style>
 {% endblock %}

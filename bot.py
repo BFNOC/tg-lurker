@@ -51,6 +51,10 @@ class Bot:
         self._running = False
         self._ready = asyncio.Event()
         self._alert_keywords: list[str] = []
+        self._alert_cooldown = 0
+        self._group_alert_configs: dict[int, dict] = {}
+        # ponytail: in-memory cooldown, resets on restart; persist if restarts cause duplicate pushes.
+        self._alert_last_sent: dict[tuple[int, str], float] = {}
         self._alert_callback = None
         self._admin_cache: dict[tuple[int, int], tuple[bool, float]] = {}
         self._admin_cache_max = 1000
@@ -159,10 +163,22 @@ class Bot:
         self._dedup.set_blocklist(self._ad_keywords)
 
     async def _reload_alert_keywords(self) -> None:
-        """Reloads alert keywords from the settings table."""
+        """Reloads global alert keywords and cooldown from settings, plus per-group alert rules."""
         raw = await self._db.get_setting("alert_keywords", "")
         self._alert_keywords = [k.strip().lower() for k in raw.split("\n") if k.strip()]
-        logger.info(f"Alert keywords loaded: {len(self._alert_keywords)}")
+        cooldown_raw = await self._db.get_setting("alert_cooldown_seconds", "0")
+        try:
+            self._alert_cooldown = max(0, int(cooldown_raw))
+        except ValueError:
+            logger.warning(f"Invalid alert_cooldown_seconds {cooldown_raw!r}, using 0")
+            self._alert_cooldown = 0
+        self._group_alert_configs = await self._db.get_group_alert_configs()
+        overrides = sum(1 for c in self._group_alert_configs.values() if c["keywords"])
+        members = sum(1 for c in self._group_alert_configs.values() if c["members_enabled"])
+        logger.info(
+            f"Alert rules loaded: global_keywords={len(self._alert_keywords)} cooldown={self._alert_cooldown}s "
+            f"group_keyword_overrides={overrides} member_alert_groups={members}"
+        )
 
     async def _reload_filter_bots(self) -> None:
         """Reloads the bot message filter toggle from the settings table."""
@@ -371,66 +387,67 @@ class Bot:
         raise ValueError("sender is not a Telegram user, skip Bio fetch")
 
     async def _check_alert(self, message, group_name: str, text: str) -> None:
-        """Checks a message against alert keywords and notifies if the sender is an admin.
+        """Checks a message against alert rules and notifies the owner.
 
-        Admin status is cached for 5 minutes per (chat_id, sender_id) pair to avoid
-        repeated Telegram API calls. FloodWait errors cause the alert to be silently skipped.
+        Per-group keywords override global ones when set. By default only admins/creators
+        trigger; groups with member alerts enabled skip the permission check entirely.
+        A (group, keyword) pair inside its cooldown window does not push again.
         """
-        if not self._alert_keywords or not self._alert_callback:
+        if not self._alert_callback or not message.sender_id:
             return
 
-        if not message.sender_id:
+        group_cfg = self._group_alert_configs.get(message.chat_id, {})
+        keywords = group_cfg.get("keywords") or self._alert_keywords
+        if not keywords:
             return
 
         text_lower = text.lower()
-        matched = [kw for kw in self._alert_keywords if kw in text_lower]
+        matched = [kw for kw in keywords if kw in text_lower]
         if not matched:
             return
 
-        import time
-        cache_key = (message.chat_id, message.sender_id)
-        cached = self._admin_cache.get(cache_key)
         now = time.time()
-
-        if cached and (now - cached[1]) < 300:
-            is_admin = cached[0]
-        else:
-            is_admin = False
-            try:
-                perms = await self._client.get_permissions(message.chat_id, message.sender_id)
-                is_admin = perms.is_admin or perms.is_creator
-            except FloodWaitError as e:
-                logger.warning(f"FloodWait {e.seconds}s on permission check, skipping alert")
-                return
-            except Exception as e:
-                logger.debug(f"Permission check failed for {message.sender_id}: {e}")
-                return
-            if len(self._admin_cache) >= self._admin_cache_max:
-                expired = [k for k, (_, ts) in self._admin_cache.items() if now - ts >= 300]
-                for k in expired:
-                    del self._admin_cache[k]
-                if len(self._admin_cache) >= self._admin_cache_max:
-                    oldest_key = min(self._admin_cache, key=lambda k: self._admin_cache[k][1])
-                    del self._admin_cache[oldest_key]
-            self._admin_cache[cache_key] = (is_admin, now)
-
-        if not is_admin:
+        cooldown = group_cfg.get("cooldown_seconds") or self._alert_cooldown
+        matched = self._filter_cooldown(message.chat_id, matched, cooldown, now)
+        if not matched:
             return
+
+        members_enabled = group_cfg.get("members_enabled", False)
+        if not members_enabled and not await self._is_admin(message, now):
+            return
+
+        # Re-check after the permission await, then reserve with no await in between so
+        # concurrent handlers see the cooldown. Released below if the push fails.
+        matched = self._filter_cooldown(message.chat_id, matched, cooldown, now)
+        if not matched:
+            return
+        reserved: dict[tuple[int, str], float | None] = {}
+        if cooldown:
+            for kw in matched:
+                key = (message.chat_id, kw)
+                reserved[key] = self._alert_last_sent.get(key)
+                self._alert_last_sent[key] = now
 
         sender_name = getattr(message, "post_author", "") or ""
         if not sender_name and message.sender:
             sender_name = getattr(message.sender, "first_name", "") or str(message.sender_id)
 
+        sender_label = sender_name if members_enabled else f"{sender_name} (管理员)"
         alert_text = (
             f"🔔 实时告警\n\n"
             f"群组: {group_name}\n"
-            f"发送者: {sender_name} (管理员)\n"
+            f"发送者: {sender_label}\n"
             f"关键词: {', '.join(matched)}\n\n"
             f"消息内容:\n{text[:500]}"
         )
 
         try:
             await self._alert_callback(alert_text)
+        except Exception as e:
+            self._release_cooldown(reserved)
+            logger.error(f"Alert send failed: {e}")
+            return
+        try:
             await self._db.insert_alert(
                 group_id=message.chat_id,
                 group_name=group_name,
@@ -440,7 +457,53 @@ class Bot:
                 message_text=text[:500],
             )
         except Exception as e:
-            logger.error(f"Alert send failed: {e}")
+            logger.error(f"Alert record failed after push: {e}")
+
+    def _filter_cooldown(self, chat_id: int, matched: list[str], cooldown: int, now: float) -> list[str]:
+        """Drops keywords still inside their (group, keyword) cooldown window, logging suppressions."""
+        if not cooldown:
+            return matched
+        cooling = [kw for kw in matched if now - self._alert_last_sent.get((chat_id, kw), 0) < cooldown]
+        if cooling:
+            logger.info(f"Alert suppressed by cooldown group={chat_id} keywords={cooling} cooldown={cooldown}s")
+        return [kw for kw in matched if kw not in cooling]
+
+    def _release_cooldown(self, reserved: dict[tuple[int, str], float | None]) -> None:
+        """Restores cooldown stamps reserved for an alert that was not sent."""
+        for key, previous in reserved.items():
+            if previous is None:
+                self._alert_last_sent.pop(key, None)
+            else:
+                self._alert_last_sent[key] = previous
+
+    async def _is_admin(self, message, now: float) -> bool:
+        """Returns whether the sender is a group admin/creator, cached for 5 minutes.
+
+        FloodWait or permission errors return False so the alert is skipped.
+        """
+        cache_key = (message.chat_id, message.sender_id)
+        cached = self._admin_cache.get(cache_key)
+        if cached and (now - cached[1]) < 300:
+            return cached[0]
+
+        try:
+            perms = await self._client.get_permissions(message.chat_id, message.sender_id)
+            is_admin = perms.is_admin or perms.is_creator
+        except FloodWaitError as e:
+            logger.warning(f"FloodWait {e.seconds}s on permission check, skipping alert")
+            return False
+        except Exception as e:
+            logger.debug(f"Permission check failed for {message.sender_id}: {e}")
+            return False
+        if len(self._admin_cache) >= self._admin_cache_max:
+            expired = [k for k, (_, ts) in self._admin_cache.items() if now - ts >= 300]
+            for k in expired:
+                del self._admin_cache[k]
+            if len(self._admin_cache) >= self._admin_cache_max:
+                oldest_key = min(self._admin_cache, key=lambda k: self._admin_cache[k][1])
+                del self._admin_cache[oldest_key]
+        self._admin_cache[cache_key] = (is_admin, now)
+        return is_admin
 
     def _register_handler(self) -> None:
         """Registers the Telethon NewMessage event handler."""

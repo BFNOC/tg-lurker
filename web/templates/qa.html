@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title_suffix %} - 问答{% endblock %}
+{% block content %}
+<div class="page-header">
+    <div>
+        <h1>历史问答</h1>
+        <p>用自然语言提问，先从保留期内的原始消息中检索，再由 LLM 只依据检索到的消息作答并标注来源</p>
+    </div>
+</div>
+
+<div class="card animate-fade-in">
+    <form hx-post="/qa" hx-target="#qa-output" hx-indicator="#qa-spinner" class="qa-form"
+          hx-on::before-request="this.querySelector('button').disabled=true"
+          hx-on::after-request="this.querySelector('button').disabled=false">
+        <div class="form-group">
+            <label for="question">问题</label>
+            <textarea id="question" name="question" rows="3" maxlength="500" required placeholder="例如：最近哪个群讨论过比特币减半？"></textarea>
+        </div>
+        <div class="qa-filters">
+            <div class="form-group">
+                <label for="qa_from">起始日期</label>
+                <input id="qa_from" name="date_from" type="date">
+            </div>
+            <div class="form-group">
+                <label for="qa_to">结束日期</label>
+                <input id="qa_to" name="date_to" type="date">
+            </div>
+            <div class="form-group">
+                <label for="qa_group">群组</label>
+                <select id="qa_group" name="group_id">
+                    <option value="">全部</option>
+                    {% for g in groups %}
+                    <option value="{{ g.group_id }}">{{ g.group_name }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <button type="submit" class="btn">提问</button>
+        </div>
+        <div id="qa-spinner" class="htmx-indicator form-hint">正在检索并生成回答，会调用两次 LLM…</div>
+    </form>
+</div>
+
+<div class="card animate-fade-in" id="qa-output" style="animation-delay: 0.05s;">
+    <p style="font-size:13px;color:var(--text-muted);">回答只依据检索到的消息；检索不到相关消息时不会生成回答。</p>
+</div>
+
+<style>
+    .qa-filters {
+        display: grid;
+        grid-template-columns: 160px 160px minmax(140px, 220px) auto;
+        gap: 12px;
+        align-items: end;
+    }
+    .qa-filters .form-group { margin-bottom: 0; }
+    .qa-keywords {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+        font-size: 12px;
+        color: var(--text-muted);
+        margin-bottom: 12px;
+    }
+    .qa-keywords span {
+        padding: 2px 8px;
+        border-radius: 100px;
+        background: var(--accent-light);
+        color: var(--accent);
+        font-weight: 700;
+    }
+    .qa-error { color: var(--danger); font-weight: 700; font-size: 14px; }
+    .qa-answer {
+        white-space: pre-wrap;
+        font-size: 14px;
+        line-height: 1.8;
+        color: var(--text);
+        padding: 12px 16px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--bg);
+        margin-bottom: 16px;
+    }
+    .qa-ref { color: var(--accent); font-weight: 700; text-decoration: none; font-family: ui-monospace, monospace; }
+    .qa-sources-title { font-size: 14px; margin-bottom: 4px; }
+    @media (max-width: 760px) {
+        .qa-filters { grid-template-columns: 1fr; }
+    }
+</style>
+{% endblock %}

@@ -1,0 +1,81 @@
+<div class="card animate-fade-in" style="animation-delay: 0.05s;">
+    <div class="card-title">
+        <svg aria-hidden="true" role="img"><use href="#icon-summaries"></use></svg>
+        摘要任务状态
+    </div>
+    <div class="task-overview">
+        <div>
+            <span>下次全局摘要</span>
+            <strong>{{ next_global_run | timestamp_to_datetime if next_global_run else "未排程" }}</strong>
+        </div>
+        <div>
+            <span>最近成功</span>
+            <strong>{{ task_overview.last_success.finished_at | timestamp_to_datetime if task_overview.last_success else "暂无" }}</strong>
+        </div>
+        <div>
+            <span>最近失败</span>
+            {% set f = task_overview.last_failure %}
+            <strong class="{% if f %}task-failed{% endif %}">{{ f.started_at | timestamp_to_datetime if f else "暂无" }}</strong>
+        </div>
+    </div>
+    {% if recent_tasks %}
+    <div class="responsive-table">
+        <table class="task-table">
+            <thead>
+                <tr><th>开始</th><th>范围</th><th>触发</th><th>状态</th><th>摘要数</th><th>说明</th></tr>
+            </thead>
+            <tbody>
+                {% for t in recent_tasks %}
+                <tr>
+                    <td>{{ t.started_at | timestamp_to_datetime }}</td>
+                    <td>{{ "全局" if t.scope == "global" else ("手动" if t.scope == "manual" else t.scope) }}</td>
+                    <td>{{ TASK_TRIGGER_LABELS.get(t.trigger, t.trigger) }}{% if t.attempt %} #{{ t.attempt }}{% endif %}</td>
+                    <td><span class="task-{{ t.status }}">{{ TASK_STATUS_LABELS.get(t.status, t.status) }}</span></td>
+                    <td>{{ t.summary_count }}</td>
+                    <td class="task-error">
+                        {{ t.error or "" }}
+                        {% if t.next_run_at %}<div>将于 {{ t.next_run_at | timestamp_to_datetime }} 重试</div>{% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <p style="font-size:13px;color:var(--text-muted);">还没有摘要任务记录。定时或手动摘要运行后会出现在这里。</p>
+    {% endif %}
+</div>
+
+<style>
+    .task-overview {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 12px;
+        margin-bottom: 16px;
+    }
+    .task-overview > div {
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--bg-raised);
+    }
+    .task-overview span {
+        display: block;
+        font-size: 12px;
+        color: var(--text-muted);
+        margin-bottom: 4px;
+    }
+    .task-table td { font-size: 13px; vertical-align: top; }
+    .task-error {
+        max-width: 420px;
+        color: var(--text-secondary);
+        word-break: break-word;
+    }
+    .task-success { color: var(--success); font-weight: 700; }
+    .task-failed, .task-interrupted { color: var(--danger); font-weight: 700; }
+    .task-running { color: var(--accent); font-weight: 700; }
+    .task-skipped { color: var(--text-muted); font-weight: 700; }
+    @media (max-width: 760px) {
+        .task-overview { grid-template-columns: 1fr; }
+    }
+</style>

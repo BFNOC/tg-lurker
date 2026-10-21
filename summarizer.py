@@ -10,7 +10,7 @@ import httpx
 from openai import AsyncOpenAI
 
 from config import Config, LLMProvider, parse_llm_providers
-from database import Database
+from database import Database, split_search_terms
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,19 @@ DEFAULT_USER_PROMPT = """群聊消息：
 _REF_INSTRUCTION = "\n\n[重要] 每个话题必须引用 2-3 条关键消息来源（不同发言人），使用 [m:消息ID] 格式。不要只引用1条。"
 
 _REF_PATTERN = re.compile(r"\[m:(\d+)\]")
+
+_QA_KEYWORD_PROMPT = (
+    "从用户问题中提取 1-5 个用于全文检索聊天记录的关键词。"
+    "关键词应是聊天消息里可能原样出现的词，去掉“最近”“哪个群”“讨论过”“有没有”这类提问用语。"
+    "只输出关键词，用空格分隔，不要解释。"
+)
+_QA_SYSTEM_PROMPT = """你是群聊记录问答助手。
+- 只能根据下面提供的消息回答，不要使用消息之外的知识，不要推测。
+- 每个结论后用 [m:ID] 标注来源消息，ID 必须来自提供的消息开头的 [m:ID]。
+- 提供的消息不足以回答时，直接说明“现有消息不足以回答”，并简述找到了哪些相关内容。
+- 用简洁的中文回答。"""
+_QA_MAX_KEYWORDS = 5
+_QA_MESSAGE_CHARS = 300
 
 LLM_PROVIDERS_SETTING = "llm_providers"
 
@@ -60,6 +73,8 @@ class Summarizer:
         self._db = db
         self._tz = ZoneInfo(config.tz)
         self._lock = asyncio.Lock()
+        # Reason for the most recent _summarize_messages failure; read under self._lock.
+        self.last_error: str | None = None
 
     async def _call_chat(self, client: AsyncOpenAI, model: str, system_prompt: str, user_prompt: str) -> str:
         """Calls the LLM via the chat completions API."""
@@ -137,6 +152,27 @@ class Summarizer:
                 )
         raise RuntimeError(f"All {len(providers)} LLM providers failed ({', '.join(failures)})")
 
+    async def extract_keywords(self, question: str) -> list[str]:
+        """Asks the LLM for search keywords in a natural-language question.
+
+        Whole-sentence FTS matches nothing, so QA retrieval needs keywords first.
+        """
+        raw = await self._call_llm(_QA_KEYWORD_PROMPT, question)
+        return split_search_terms(re.sub(r"[,，、;；\n]", " ", raw))[:_QA_MAX_KEYWORDS]
+
+    async def answer_question(self, question: str, messages: list[dict]) -> str:
+        """Answers a question grounded only in the given messages, citing [m:messages.id].
+
+        QA cites the global messages.id, unlike summaries which cite per-group Telegram message_id.
+        """
+        lines = []
+        for m in messages:
+            ts = datetime.fromtimestamp(m["timestamp"], self._tz).strftime("%Y-%m-%d %H:%M")
+            text = m["text"][:_QA_MESSAGE_CHARS]
+            lines.append(f"[m:{m['id']}][{ts}][{m['group_name']}][{m.get('sender_name') or '?'}]: {text}")
+        user_prompt = f"问题：{question}\n\n消息：\n" + "\n".join(lines)
+        return await self._call_llm(_QA_SYSTEM_PROMPT, user_prompt)
+
     def _truncate_messages(self, messages: list[dict], max_chars: int = 3000) -> str:
         """Formats messages into text, keeping the most recent ones within the character limit."""
         sorted_msgs = sorted(messages, key=lambda m: m["message_id"])
@@ -184,7 +220,7 @@ class Summarizer:
     async def _create_context_windows(
         self, summary_id: int, group_id: int, ref_ids: list[int], messages: list[dict], context_radius: int,
         summary_text: str = "",
-    ) -> set[int]:
+    ) -> None:
         """Creates context windows around referenced messages, grouped by topic."""
         valid_msg_ids = {m["message_id"] for m in messages}
         valid_refs = [r for r in ref_ids if r in valid_msg_ids]
@@ -218,7 +254,6 @@ class Summarizer:
         else:
             ref_groups = self._group_nearby_refs(valid_refs, messages, context_radius)
 
-        keep_ids: set[int] = set()
         for group in ref_groups:
             primary_ref = group[0]
             window_msgs = await self._db.get_messages_around(group_id, primary_ref, context_radius)
@@ -237,8 +272,6 @@ class Summarizer:
                 summary_id, group_id, primary_ref, covered_refs=group
             )
             await self._db.insert_context_messages(window_id, window_msgs)
-            keep_ids.update(m["message_id"] for m in window_msgs)
-        return keep_ids
 
     @staticmethod
     def _topic_has_refs(topic_text: str) -> bool:
@@ -332,6 +365,7 @@ class Summarizer:
 
     async def _summarize_messages(self, messages: list[dict]) -> tuple[str, list[int]] | None:
         """Sends messages to the LLM and returns the summary text with referenced message IDs."""
+        self.last_error = None
         if not messages:
             return None
 
@@ -345,6 +379,7 @@ class Summarizer:
         try:
             summary = await self._call_llm(system_prompt, user_prompt)
             if not summary:
+                self.last_error = "LLM returned an empty summary"
                 return None
             summary = summary.strip()
             summary, ref_ids = self._supplement_references(summary, messages)
@@ -352,6 +387,7 @@ class Summarizer:
         except Exception as e:
             group_name = messages[0].get("group_name", "Unknown")
             group_id = messages[0].get("group_id", 0)
+            self.last_error = f"{type(e).__name__}: {e}"
             logger.error(f"LLM failed for group {group_name} ({group_id}): {e}")
             return None
 
@@ -392,7 +428,8 @@ class Summarizer:
 
             result = await self._summarize_messages(messages)
             if result is None:
-                return None
+                # Raise so the scheduler records the failure and schedules a retry.
+                raise RuntimeError(self.last_error or "summary generation failed")
 
             summary, ref_ids = result
             summary_id = await self._db.insert_summary(
@@ -402,6 +439,7 @@ class Summarizer:
                 message_count=len(messages),
                 summary_text=summary,
                 biz_period=biz_period,
+                covered_until=max(m["timestamp"] for m in messages),
             )
             if summary_id is None:
                 return None
@@ -448,7 +486,6 @@ class Summarizer:
         if biz_date is None:
             biz_date = datetime.now(self._tz).strftime("%Y-%m-%d")
 
-        snapshot_ts = int(datetime.now(self._tz).timestamp())
         active_groups = await self._db.get_active_groups()
 
         if group_ids is not None:
@@ -460,7 +497,7 @@ class Summarizer:
             "biz_period": biz_period,
             "groups": [],
             "failed": [],
-            "snapshot_ts": snapshot_ts,
+            "errors": [],
         }
 
         for group in active_groups:
@@ -476,6 +513,7 @@ class Summarizer:
                 messages = await self._db.get_messages_by_date(biz_date, group_id)
                 if messages:
                     results["failed"].append(group_name)
+                    results["errors"].append(f"{group_name}: {self.last_error or 'summary generation failed'}")
                 continue
 
             summary, ref_ids, messages = result
@@ -488,27 +526,21 @@ class Summarizer:
                 message_count=msg_count,
                 summary_text=summary,
                 biz_period=biz_period,
+                covered_until=max(m["timestamp"] for m in messages),
             )
             if summary_id is None:
                 continue
 
-            keep_ids = await self._create_context_windows(summary_id, group_id, ref_ids, messages, context_radius, summary)
+            await self._create_context_windows(summary_id, group_id, ref_ids, messages, context_radius, summary)
 
             results["groups"].append({
                 "name": group_name,
                 "count": msg_count,
                 "summary": summary,
                 "group_id": group_id,
-                "keep_ids": keep_ids,
-                "skip_clear": not keep_ids,
             })
 
             await asyncio.sleep(1)
-
-        if not results["failed"]:
-            results["ready_to_clear"] = True
-        else:
-            results["ready_to_clear"] = False
 
         await self._cleanup_expired()
 
@@ -525,13 +557,16 @@ class Summarizer:
         ])
 
     async def _cleanup_expired(self) -> None:
-        """Deletes expired summaries and evicts LRU context messages beyond the configured limit."""
+        """Deletes expired messages and summaries, then evicts LRU context messages beyond the configured limit."""
         retention_str = await self._db.get_setting(
             "summary_retention_days", str(self._config.summary_retention_days)
         )
         retention = int(retention_str)
         cutoff = datetime.now(self._tz) - timedelta(days=retention)
         cutoff_date = cutoff.strftime("%Y-%m-%d")
+        deleted = await self._db.delete_expired_messages(cutoff_date)
+        if deleted:
+            logger.info(f"Cleaned {deleted} expired summarized messages before {cutoff_date}")
         deleted = await self._db.delete_expired_summaries(cutoff_date)
         if deleted:
             logger.info(f"Cleaned {deleted} expired summaries before {cutoff_date}")

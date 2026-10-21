@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title_suffix %} - 搜索{% endblock %}
+{% block content %}
+<div class="page-header">
+    <div>
+        <h1>消息搜索</h1>
+        <p>在保留期内的原始消息中全文检索，多个关键词用空格分隔</p>
+    </div>
+</div>
+
+<div class="card animate-fade-in">
+    <form method="get" action="/search" class="search-filter">
+        <div class="form-group">
+            <label for="q">关键词</label>
+            <input id="q" name="q" type="search" value="{{ q }}" placeholder="例如：比特币 减半" autofocus>
+        </div>
+        <div class="form-group">
+            <label for="date_from">起始日期</label>
+            <input id="date_from" name="date_from" type="date" value="{{ date_from }}">
+        </div>
+        <div class="form-group">
+            <label for="date_to">结束日期</label>
+            <input id="date_to" name="date_to" type="date" value="{{ date_to }}">
+        </div>
+        <div class="form-group">
+            <label for="group_id">群组</label>
+            <select id="group_id" name="group_id">
+                <option value="">全部</option>
+                {% for g in groups %}
+                <option value="{{ g.group_id }}" {% if selected_group == g.group_id|string %}selected{% endif %}>{{ g.group_name }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <button type="submit" class="btn">搜索</button>
+    </form>
+    {% if not fts_enabled %}
+    <div class="form-hint" style="margin-top:12px;">当前 SQLite 不支持 trigram 全文索引，已退回逐条匹配，数据量大时会较慢。</div>
+    {% endif %}
+</div>
+
+{% if q %}
+{% set qs = 'q=' ~ (q|urlencode) ~ '&date_from=' ~ date_from ~ '&date_to=' ~ date_to ~ '&group_id=' ~ selected_group %}
+<div class="card animate-fade-in" style="animation-delay: 0.05s;">
+    {% if results %}
+    <div class="search-summary">共 {{ total }} 条结果</div>
+    {% set hits = results %}
+    {% include "_message_hits.html" %}
+    <div class="search-pagination">
+        {% if page > 1 %}
+        <a class="btn btn-sm btn-ghost" href="/search?{{ qs }}&page={{ page - 1 }}">上一页</a>
+        {% endif %}
+        <span>{{ page }} / {{ total_pages }}</span>
+        {% if page < total_pages %}
+        <a class="btn btn-sm btn-ghost" href="/search?{{ qs }}&page={{ page + 1 }}">下一页</a>
+        {% endif %}
+    </div>
+    {% else %}
+    <div class="empty-state">
+        <svg aria-hidden="true" role="img"><use href="#icon-summaries"></use></svg>
+        <h3>没有匹配的消息</h3>
+        <p>换个关键词，或放宽日期和群组范围。已摘要的消息只保留「数据保留天数」内的部分。</p>
+    </div>
+    {% endif %}
+</div>
+{% endif %}
+
+<style>
+    .search-filter {
+        display: grid;
+        grid-template-columns: minmax(220px, 1fr) 160px 160px minmax(140px, 200px) auto;
+        gap: 12px;
+        align-items: end;
+    }
+    .search-filter .form-group { margin-bottom: 0; }
+    .search-summary {
+        font-size: 12px;
+        font-weight: 700;
+        color: var(--text-muted);
+        padding-bottom: 8px;
+        border-bottom: 1px solid var(--border);
+    }
+    .search-pagination {
+        margin-top: 16px;
+        padding-top: 12px;
+        border-top: 1px solid var(--border);
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        gap: 10px;
+        color: var(--text-muted);
+        font-size: 13px;
+    }
+    @media (max-width: 760px) {
+        .search-filter { grid-template-columns: 1fr; }
+    }
+</style>
+{% endblock %}

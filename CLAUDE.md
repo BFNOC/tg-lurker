@@ -74,7 +74,9 @@ docker compose up --build
 
 ## 数据库 Schema
 
-核心表: `messages`, `summaries`, `context_windows`, `context_messages`, `monitored_groups`, `settings`, `blocked_senders`, `alerts`
+核心表: `messages`, `summaries`, `context_windows`, `context_messages`, `monitored_groups`, `settings`, `blocked_senders`, `alerts`, `summary_tasks`
+
+全文索引: `messages_fts`（FTS5 trigram，external content，触发器同步）。原始消息摘要后保留 `summary_retention_days` 天，未摘要消息不自动删除。
 
 ## 环境变量
 

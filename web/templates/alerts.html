@@ -1,24 +1,62 @@
 {% extends "base.html" %}
 {% block title_suffix %} - 告警{% endblock %}
 {% block content %}
+{% set group_qs = '&group_id=' ~ selected_group if selected_group else '' %}
 <div class="page-header">
     <div>
         <h1>告警历史</h1>
-        <p>管理员/群主触发的实时告警记录（共 {{ total }} 条）</p>
+        <p>实时告警记录（共 {{ total }} 条，未读 {{ unread_count }} 条）</p>
     </div>
+    {% if unread_count %}
+    <form method="post" action="/alerts/read-all">
+        <input type="hidden" name="group_id" value="{{ selected_group }}">
+        <button type="submit" class="btn btn-sm">全部标为已读</button>
+    </form>
+    {% endif %}
+</div>
+
+<div class="alert-filters animate-fade-in">
+    <div class="alert-read-tabs" aria-label="已读筛选">
+        <a href="/alerts?read=all{{ group_qs }}" class="{% if read_filter == 'all' %}active{% endif %}">全部</a>
+        <a href="/alerts?read=unread{{ group_qs }}" class="{% if read_filter == 'unread' %}active{% endif %}">
+            未读{% if unread_count %} <span class="alert-unread-count">{{ unread_count }}</span>{% endif %}
+        </a>
+        <a href="/alerts?read=read{{ group_qs }}" class="{% if read_filter == 'read' %}active{% endif %}">已读</a>
+    </div>
+    <form method="get" action="/alerts">
+        <input type="hidden" name="read" value="{{ read_filter }}">
+        <select name="group_id" aria-label="群组筛选" onchange="this.form.submit()">
+            <option value="">全部群组</option>
+            {% for g in groups %}
+            <option value="{{ g.group_id }}" {% if selected_group == g.group_id|string %}selected{% endif %}>{{ g.group_name }}</option>
+            {% endfor %}
+        </select>
+    </form>
 </div>
 
 {% if alerts %}
 <div class="card animate-fade-in">
     {% for a in alerts %}
-    <div class="alert-item">
+    <div class="alert-item{% if not a.is_read %} alert-unread{% endif %}">
         <div class="alert-header">
             <div class="alert-meta">
                 <span class="alert-group">{{ a.group_name }}</span>
                 <span class="alert-sender">{{ a.sender_name }}</span>
                 <span class="alert-keywords">{{ a.keywords }}</span>
             </div>
-            <span class="alert-time">{{ a.created_at }}</span>
+            <div class="alert-meta">
+                <span class="alert-time">{{ a.created_at | timestamp_to_datetime }}</span>
+                <span id="alert-read-{{ a.id }}">
+                    {% if a.is_read %}
+                    <span class="alert-read-badge">已读</span>
+                    {% else %}
+                    <form hx-post="/alerts/{{ a.id }}/read" hx-target="#alert-read-{{ a.id }}" hx-swap="innerHTML"
+                          hx-on::after-request="this.closest('.alert-item').classList.remove('alert-unread')">
+                        <button type="submit" class="btn btn-sm btn-ghost">标为已读</button>
+                    </form>
+                    {% endif %}
+                </span>
+            </div>
         </div>
         <div class="alert-body">{{ a.message_text[:300] }}{% if a.message_text|length > 300 %}...{% endif %}</div>
     </div>
@@ -27,11 +65,11 @@
     {% if total_pages > 1 %}
     <div style="display:flex;justify-content:center;gap:6px;margin-top:20px;padding-top:16px;border-top:1px solid var(--border);">
         {% if page > 1 %}
-        <a href="/alerts?page={{ page - 1 }}" class="btn btn-sm btn-ghost">上一页</a>
+        <a href="/alerts?read={{ read_filter }}{{ group_qs }}&page={{ page - 1 }}" class="btn btn-sm btn-ghost">上一页</a>
         {% endif %}
         <span style="font-size:13px;color:var(--text-muted);padding:6px 12px;">{{ page }} / {{ total_pages }}</span>
         {% if page < total_pages %}
-        <a href="/alerts?page={{ page + 1 }}" class="btn btn-sm btn-ghost">下一页</a>
+        <a href="/alerts?read={{ read_filter }}{{ group_qs }}&page={{ page + 1 }}" class="btn btn-sm btn-ghost">下一页</a>
         {% endif %}
     </div>
     {% endif %}
@@ -41,22 +79,68 @@
     <div class="empty-state">
         <svg aria-hidden="true" role="img"><use href="#icon-alert"></use></svg>
         <h3>暂无告警记录</h3>
-        <p>当管理员/群主发送的消息命中告警关键词时，记录会出现在这里。请先在设置页配置告警关键词。</p>
+        <p>消息命中告警关键词时，记录会出现在这里。全局关键词在设置页配置，单群规则在群组页配置。</p>
     </div>
 </div>
 {% endif %}
 
 <style>
+    .alert-filters {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+        margin-bottom: 16px;
+    }
+    .alert-read-tabs { display: flex; gap: 8px; }
+    .alert-read-tabs a {
+        min-height: 40px;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 12px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        color: var(--text-secondary);
+        text-decoration: none;
+        font-size: 13px;
+        font-weight: 700;
+        background: var(--bg-raised);
+    }
+    .alert-read-tabs a.active,
+    .alert-read-tabs a:hover {
+        color: var(--accent);
+        border-color: var(--accent);
+        background: var(--accent-light);
+    }
+    .alert-unread-count {
+        min-width: 20px;
+        padding: 0 6px;
+        border-radius: 100px;
+        background: var(--danger);
+        color: #fff;
+        font-size: 11px;
+        text-align: center;
+    }
     .alert-item {
         padding: 16px 0;
         border-bottom: 1px solid var(--border);
     }
     .alert-item:last-child { border-bottom: none; }
+    .alert-unread { box-shadow: inset 3px 0 0 var(--danger); padding-left: 12px; }
+    .alert-read-badge {
+        font-size: 12px;
+        color: var(--text-muted);
+        font-weight: 600;
+    }
     .alert-header {
         display: flex;
         justify-content: space-between;
         align-items: center;
         margin-bottom: 8px;
+        gap: 8px;
+        flex-wrap: wrap;
     }
     .alert-meta {
         display: flex;
@@ -99,14 +183,4 @@
         padding: 12px 16px;
     }
 </style>
-
-<script>
-    document.querySelectorAll('.alert-time').forEach(el => {
-        const ts = parseInt(el.textContent);
-        if (!isNaN(ts)) {
-            const d = new Date(ts * 1000);
-            el.textContent = d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
-        }
-    });
-</script>
 {% endblock %}

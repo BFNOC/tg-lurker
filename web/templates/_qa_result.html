@@ -1,0 +1,14 @@
+<div class="qa-result">
+    {% if keywords %}
+    <div class="qa-keywords">检索关键词：{% for k in keywords %}<span>{{ k }}</span>{% endfor %}{% if retrieved %} · 命中 {{ retrieved }} 条{% endif %}</div>
+    {% endif %}
+    {% if error %}
+    <p class="qa-error">{{ error }}</p>
+    {% else %}
+    <div class="qa-answer">{{ answer }}</div>
+    <h3 class="qa-sources-title">{% if cited %}引用的消息{% else %}检索到的消息（回答未标注引用）{% endif %}</h3>
+    {% set hits = sources %}
+    {% set show_ref = true %}
+    {% include "_message_hits.html" %}
+    {% endif %}
+</div>

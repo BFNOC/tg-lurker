@@ -76,6 +76,34 @@
         align-items: center;
         gap: 6px;
     }
+    .alert-config summary {
+        cursor: pointer;
+        font-size: 12px;
+        color: var(--text-muted);
+    }
+    .alert-config form {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin-top: 8px;
+        max-width: 320px;
+        font-size: 12px;
+    }
+    .alert-config .alert-members {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+    }
+    .alert-config button { align-self: flex-start; }
+    .task-success { color: var(--success); font-weight: 700; }
+    .task-failed, .task-interrupted { color: var(--danger); font-weight: 700; }
+    .task-running { color: var(--accent); font-weight: 700; }
+    .task-skipped { color: var(--text-muted); font-weight: 700; }
+    .task-error-inline {
+        display: block;
+        color: var(--danger);
+        word-break: break-word;
+    }
     form.htmx-request, button.htmx-request {
         opacity: 0.6;
         pointer-events: none;
@@ -120,6 +148,27 @@
                                 暂无摘要数据
                                 {% endif %}
                             </span>
+                            <details class="alert-config"{% if alert_saved_group_id == g.group_id %} open{% endif %}>
+                                <summary>
+                                    告警规则：{% if g.alert.keywords_raw %}专属关键词{% else %}全局关键词{% endif %}
+                                    · {% if g.alert.members_enabled %}所有成员{% else %}仅管理员{% endif %}
+                                    {% if g.alert.cooldown_seconds %}· 冷却 {{ g.alert.cooldown_seconds }} 秒{% endif %}
+                                </summary>
+                                <form hx-post="/groups/{{ g.group_id }}/alerts"
+                                      hx-target="#group-row-{{ g.group_id }}"
+                                      hx-select="#group-row-{{ g.group_id }}"
+                                      hx-swap="outerHTML">
+                                    <label for="alert-kw-{{ g.group_id }}">专属关键词（每行一个，留空用全局）</label>
+                                    <textarea id="alert-kw-{{ g.group_id }}" name="alert_keywords" rows="3">{{ g.alert.keywords_raw }}</textarea>
+                                    <label for="alert-cd-{{ g.group_id }}">冷却时间（秒，0 用全局）</label>
+                                    <input id="alert-cd-{{ g.group_id }}" type="number" name="alert_cooldown_seconds" min="0" max="86400" value="{{ g.alert.cooldown_seconds }}">
+                                    <label class="alert-members">
+                                        <input type="checkbox" name="alert_members_enabled" value="1" {% if g.alert.members_enabled %}checked{% endif %}>
+                                        允许普通成员触发
+                                    </label>
+                                    <button type="submit" class="btn btn-sm">保存告警规则</button>
+                                </form>
+                            </details>
                         </div>
                     </td>
                     <td class="group-id">{{ g.group_id }}</td>
@@ -147,6 +196,16 @@
                                     style="{% if g.frequency_mode != 'custom' %}display:none;{% endif %}">保存</button>
                             <span class="frequency-hint">
                                 当前：{{ g.frequency_label }} · 生效：{{ g.effective_summary_cron }}
+                            </span>
+                            <span class="frequency-hint">
+                                下次：{{ g.next_run_at | timestamp_to_datetime if g.next_run_at else "未排程" }}
+                                {% if g.last_task %}
+                                · 最近任务：<span class="task-{{ g.last_task.status }}">{{ TASK_STATUS_LABELS.get(g.last_task.status, g.last_task.status) }}</span>
+                                {{ g.last_task.started_at | timestamp_to_datetime }}
+                                {% if g.last_task.error %}<span class="task-error-inline">{{ g.last_task.error }}</span>{% endif %}
+                                {% elif not g.summary_cron %}
+                                · 随全局任务，见仪表盘
+                                {% endif %}
                             </span>
                             {% if frequency_error_group_id == g.group_id %}
                             <span class="frequency-error">{{ frequency_error }}</span>

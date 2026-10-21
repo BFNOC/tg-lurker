@@ -111,30 +111,47 @@ class SummaryScheduler:
 
     async def _run_global_summary(self) -> None:
         """Triggers the global summary generation."""
-        await self._attempt_global_summary(0)
+        await self._attempt_global_summary(0, datetime.now(self._tz).strftime("%Y-%m-%d"))
 
-    async def _attempt_global_summary(self, retry_count: int) -> None:
-        """Runs the global summary for all default-cron groups, retrying on failure."""
+    @staticmethod
+    def _trigger_name(retry_count: int) -> str:
+        """Returns the summary_tasks trigger label for an attempt."""
+        return "scheduled" if retry_count == 0 else "retry"
+
+    async def _attempt_global_summary(self, retry_count: int, biz_date: str) -> None:
+        """Runs the global summary for all default-cron groups on biz_date, retrying on failure.
+
+        Groups whose LLM call failed count as a failed attempt; the retry only reruns them
+        because run_daily_summary skips groups that already have a summary. biz_date is fixed
+        by the first attempt so a retry after midnight still summarizes the original day.
+        """
+        task_id = await self._db.start_summary_task(
+            "global", self._trigger_name(retry_count), retry_count, biz_date=biz_date, biz_period="daily"
+        )
+        summary_count = 0
         try:
             groups = await self._db.get_default_cron_groups()
             if not groups:
                 logger.info("Global summary skipped: no default-cron active groups")
+                await self._db.finish_summary_task(task_id, "skipped", error="no default-cron active groups")
                 return
 
             group_ids = [g["group_id"] for g in groups]
-            results = await self._summarizer.run_daily_summary(group_ids=group_ids, skip_existing=True)
+            results = await self._summarizer.run_daily_summary(
+                group_ids=group_ids, biz_date=biz_date, skip_existing=True
+            )
+            summary_count = len(results["groups"])
             report = self._summarizer.format_report(results)
 
             await self._send_report(report, bool(results["groups"]))
-
-            if results.get("ready_to_clear"):
-                await self._clear_messages(results)
-                await self._clear_custom_group_messages(results["date"], results.get("snapshot_ts"))
-
-            logger.info(f"Summary complete: {len(results['groups'])} groups")
+            logger.info(f"Summary complete: {summary_count} groups, {len(results['failed'])} failed")
+            if results["errors"]:
+                raise RuntimeError(f"{len(results['errors'])} groups failed: " + "; ".join(results["errors"]))
+            await self._db.finish_summary_task(task_id, "success", summary_count)
 
         except Exception as e:
-            await self._schedule_retry("global", retry_count, e)
+            next_run_at = await self._schedule_retry("global", retry_count, e, biz_date)
+            await self._db.finish_summary_task(task_id, "failed", summary_count, _error_text(e), next_run_at)
 
     async def _run_group_summary(self, group_id: int) -> None:
         """Triggers summary generation for a single group."""
@@ -142,17 +159,25 @@ class SummaryScheduler:
 
     async def _attempt_group_summary(self, group_id: int, retry_count: int) -> None:
         """Runs an incremental summary for the specified group, retrying on failure."""
+        task_id = await self._db.start_summary_task(
+            f"group:{group_id}", self._trigger_name(retry_count), retry_count, group_id=group_id
+        )
         try:
             result = await self._summarizer.run_incremental_summary(group_id)
             if not result:
                 logger.info(f"Group summary skipped: group_id={group_id}")
+                await self._db.finish_summary_task(
+                    task_id, "skipped", error="no new messages, fewer than 5, or period already summarized"
+                )
                 return
 
             report = self._summarizer.format_incremental_report(result)
             await self._send_report(report, True)
             logger.info(f"Group summary complete: group_id={group_id}")
+            await self._db.finish_summary_task(task_id, "success", 1)
         except Exception as e:
-            await self._schedule_retry(f"group:{group_id}", retry_count, e)
+            next_run_at = await self._schedule_retry(f"group:{group_id}", retry_count, e)
+            await self._db.finish_summary_task(task_id, "failed", 0, _error_text(e), next_run_at)
 
     async def _send_report(self, report: str, has_groups: bool) -> None:
         """Sends the summary report via the configured callback if Telegram push is enabled."""
@@ -165,56 +190,45 @@ class SummaryScheduler:
         if tg_push.lower() not in ("false", "0", "no"):
             await self._send_callback(report)
 
-    async def _clear_messages(self, results: dict) -> None:
-        """Deletes summarized messages except those referenced in context windows."""
-        biz_date = results["date"]
-        snapshot_ts = results.get("snapshot_ts")
-        for g in results["groups"]:
-            if g.get("skip_clear"):
-                logger.warning(f"Skipping message cleanup for {g['name']}: no valid context references")
-                continue
-            keep_ids = g.get("keep_ids", set())
-            await self._db.delete_messages_except_context(
-                biz_date, snapshot_ts, keep_ids, g["group_id"]
-            )
-
-    async def _clear_custom_group_messages(self, biz_date: str, snapshot_ts: int | None) -> None:
-        """Deletes summarized messages for custom-cron groups, preserving context-referenced messages."""
-        async with self._summarizer._lock:
-            for group in await self._db.get_custom_cron_groups():
-                keep_ids = await self._db.get_context_message_ids_for_group_date(biz_date, group["group_id"])
-                if not keep_ids:
-                    logger.warning(f"Skipping custom message cleanup for {group['group_name']}: no valid context references")
-                    continue
-                await self._db.delete_messages_except_context(
-                    biz_date, snapshot_ts, keep_ids, group["group_id"]
-                )
-
-    async def _schedule_retry(self, scope: str, retry_count: int, error: Exception) -> None:
-        """Schedules a retry for a failed summary job if retries remain."""
+    async def _schedule_retry(
+        self, scope: str, retry_count: int, error: Exception, biz_date: str | None = None
+    ) -> int | None:
+        """Schedules a retry for a failed summary job if retries remain. Returns the retry timestamp."""
         next_retry = retry_count + 1
-        logger.error(f"Summary failed scope={scope} attempt={next_retry}: {error}")
+        logger.error(f"Summary failed scope={scope} attempt={next_retry}: {_error_text(error)}")
 
         if next_retry >= self.MAX_RETRIES:
-            return
+            logger.error(f"Summary retries exhausted scope={scope} after {next_retry} attempts")
+            return None
 
         if scope == "global":
             func = self._attempt_global_summary
-            args = [next_retry]
+            args = [next_retry, biz_date]
         else:
             group_id = int(scope.split(":", 1)[1])
             func = self._attempt_group_summary
             args = [group_id, next_retry]
 
+        run_date = datetime.now(self._tz) + timedelta(minutes=self.RETRY_DELAY_MINUTES)
         self._scheduler.add_job(
             func,
             "date",
-            run_date=datetime.now(self._tz) + timedelta(minutes=self.RETRY_DELAY_MINUTES),
+            run_date=run_date,
             args=args,
             id=f"summary:retry:{scope}:{next_retry}",
             replace_existing=True,
         )
         logger.info(f"Retry scheduled scope={scope} in {self.RETRY_DELAY_MINUTES} minutes")
+        return int(run_date.timestamp())
+
+    def next_run_times(self) -> dict[str, int]:
+        """Returns next fire timestamps of summary jobs keyed by job id."""
+        # Jobs added before the scheduler starts have no next_run_time attribute yet.
+        return {
+            job.id: int(job.next_run_time.timestamp())
+            for job in self._scheduler.get_jobs()
+            if job.id.startswith("summary:") and getattr(job, "next_run_time", None)
+        }
 
     async def trigger_now(
         self,
@@ -222,9 +236,28 @@ class SummaryScheduler:
         biz_date: str | None = None,
         biz_period: str | None = None,
     ) -> dict:
-        """Triggers an immediate summary for the specified groups or all groups."""
-        return await self._summarizer.run_daily_summary(group_ids, biz_date, biz_period=biz_period or "daily")
+        """Triggers an immediate summary for the specified groups or all groups, recording a manual task."""
+        group_id = group_ids[0] if group_ids and len(group_ids) == 1 else None
+        task_id = await self._db.start_summary_task(
+            "manual", "manual", group_id=group_id, biz_date=biz_date, biz_period=biz_period
+        )
+        try:
+            results = await self._summarizer.run_daily_summary(group_ids, biz_date, biz_period=biz_period or "daily")
+        except Exception as e:
+            await self._db.finish_summary_task(task_id, "failed", error=_error_text(e))
+            raise
+        summary_count = len(results["groups"])
+        if results["errors"]:
+            await self._db.finish_summary_task(task_id, "failed", summary_count, "; ".join(results["errors"]))
+        else:
+            await self._db.finish_summary_task(task_id, "success", summary_count)
+        return results
 
     def stop(self) -> None:
         """Shuts down the scheduler immediately without waiting for running jobs."""
         self._scheduler.shutdown(wait=False)
+
+
+def _error_text(error: Exception) -> str:
+    """Formats an exception with its type for durable task records."""
+    return f"{type(error).__name__}: {error}"[:1000]

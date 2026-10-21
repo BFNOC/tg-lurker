@@ -11,7 +11,9 @@ from zoneinfo import ZoneInfo
 from apscheduler.triggers.cron import CronTrigger
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from markupsafe import Markup, escape
 
+from database import split_search_terms
 from web import templates
 from web.auth import (
     SESSION_DAYS_SETTING,
@@ -41,6 +43,17 @@ FREQUENCY_LABELS = {
     "daily": "每天一次",
     "custom": "自定义",
 }
+
+TASK_STATUS_LABELS = {
+    "running": "运行中",
+    "success": "成功",
+    "skipped": "跳过",
+    "failed": "失败",
+    "interrupted": "中断",
+}
+TASK_TRIGGER_LABELS = {"scheduled": "定时", "retry": "重试", "manual": "手动"}
+templates.env.globals["TASK_STATUS_LABELS"] = TASK_STATUS_LABELS
+templates.env.globals["TASK_TRIGGER_LABELS"] = TASK_TRIGGER_LABELS
 
 QUICK_URL_DOMAINS = ("t.me", "pay.ldxp.cn")
 _URL_DOMAIN_FILTER_RE = re.compile(r"^[a-z0-9.-]+(?::[0-9]{1,5})?$")
@@ -76,6 +89,56 @@ def _parse_optional_group_id(request: Request) -> int | None:
     """Parses an optional group_id query parameter."""
     group_id = request.query_params.get("group_id", "")
     return int(group_id) if group_id else None
+
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _date_param(request: Request, name: str) -> str:
+    """Returns a YYYY-MM-DD query parameter, or '' when missing or malformed."""
+    value = request.query_params.get(name, "").strip()
+    return value if _DATE_RE.match(value) else ""
+
+
+def _int_param(request: Request, name: str, default: int | None = None) -> int | None:
+    """Parses an integer query parameter, falling back to default when malformed."""
+    try:
+        return int(request.query_params.get(name, ""))
+    except ValueError:
+        return default
+
+
+def _highlight_snippet(text: str, terms: list[str], width: int = 160) -> Markup:
+    """Escapes text, wraps term matches in <mark>, and trims to a window around the first match."""
+    lower = text.lower()
+    hits = [i for i in (lower.find(t.lower()) for t in terms) if i >= 0]
+    start = max(0, min(hits) - width // 3) if hits else 0
+    end = min(len(text), start + width)
+    chunk = text[start:end]
+    parts: list[Markup] = [Markup("…")] if start > 0 else []
+    if terms:
+        pattern = re.compile(
+            "|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True)), re.IGNORECASE
+        )
+        pos = 0
+        for m in pattern.finditer(chunk):
+            parts.append(escape(chunk[pos:m.start()]))
+            parts.append(Markup("<mark>%s</mark>") % m.group())
+            pos = m.end()
+        parts.append(escape(chunk[pos:]))
+    else:
+        parts.append(escape(chunk))
+    if end < len(text):
+        parts.append(Markup("…"))
+    return Markup("").join(parts)
+
+
+def _message_link(message: dict) -> str:
+    """Returns the /messages URL that pages to and anchors a stored message."""
+    return (
+        f"/messages?date={message['biz_date']}&group_id={message['group_id']}"
+        f"&msg={message['message_id']}#m-{message['group_id']}-{message['message_id']}"
+    )
 
 
 def _safe_filename_part(name: str) -> str:
@@ -181,6 +244,7 @@ async def _settings_form_values(db, config) -> dict:
         "user_prompt": await db.get_setting("user_prompt", ""),
         "ad_keywords": await db.get_setting("ad_keywords", ""),
         "alert_keywords": await db.get_setting("alert_keywords", ""),
+        "alert_cooldown_seconds": await db.get_setting("alert_cooldown_seconds", "0"),
         "filter_bot_messages": await db.get_setting("filter_bot_messages", "true"),
         "context_radius": await db.get_setting("context_radius", "30"),
         "context_max_rows": await db.get_setting("context_max_rows", "50000"),
@@ -328,7 +392,17 @@ async def _groups_template_context(request: Request) -> dict:
     config = request.app.state.config
     global_cron = await db.get_setting("summary_cron", config.summary_cron)
     groups = await db.list_groups_with_activity()
+    scheduler = request.app.state.scheduler
+    next_runs = scheduler.next_run_times() if scheduler is not None else {}
+    latest_tasks = await db.get_latest_group_summary_tasks()
+    alert_configs = await db.get_group_alert_configs()
     for group in groups:
+        group["alert"] = alert_configs.get(
+            group["group_id"], {"keywords_raw": "", "cooldown_seconds": 0, "members_enabled": False}
+        )
+        job_id = f"summary:group:{group['group_id']}" if group.get("summary_cron") else "summary:global"
+        group["next_run_at"] = next_runs.get(job_id)
+        group["last_task"] = latest_tasks.get(group["group_id"])
         avg = group["avg_daily_messages"]
         mode = _frequency_mode(group.get("summary_cron"))
         group["avg_daily_messages_display"] = int(round(avg))
@@ -427,20 +501,107 @@ async def alerts_page(request: Request):
     if redirect:
         return redirect
 
+    return templates.TemplateResponse(request, "alerts.html", await _alerts_context(request))
+
+
+_ALERT_READ_FILTERS = {"all": None, "unread": False, "read": True}
+
+
+async def _alerts_context(request: Request) -> dict:
+    """Builds the alerts page context from read-state, group and page query parameters."""
     db = request.app.state.db
-    page = int(request.query_params.get("page", "1"))
+    page = max(1, _int_param(request, "page", 1))
     per_page = 30
+    read_filter = request.query_params.get("read", "all")
+    if read_filter not in _ALERT_READ_FILTERS:
+        read_filter = "all"
+    is_read = _ALERT_READ_FILTERS[read_filter]
+    group_id = _int_param(request, "group_id")
 
-    total = await db.get_alert_count()
-    alerts = await db.get_alerts(limit=per_page, offset=(page - 1) * per_page)
-    total_pages = max(1, (total + per_page - 1) // per_page)
-
-    return templates.TemplateResponse(request, "alerts.html", {
+    total = await db.get_alert_count(is_read=is_read, group_id=group_id)
+    alerts = await db.get_alerts(
+        limit=per_page, offset=(page - 1) * per_page, is_read=is_read, group_id=group_id
+    )
+    return {
         "alerts": alerts,
         "total": total,
+        "unread_count": await db.get_alert_count(is_read=False, group_id=group_id),
         "page": page,
-        "total_pages": total_pages,
-    })
+        "total_pages": max(1, (total + per_page - 1) // per_page),
+        "read_filter": read_filter,
+        "selected_group": "" if group_id is None else str(group_id),
+        "groups": await db.list_all_groups(),
+    }
+
+
+@router.post("/alerts/{alert_id}/read")
+async def mark_alert_read(request: Request, alert_id: int):
+    """Marks one alert as read and returns the updated row for HTMX."""
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+    csrf_err = await _require_csrf(request)
+    if csrf_err:
+        return csrf_err
+    await request.app.state.db.mark_alert_read(alert_id)
+    return HTMLResponse("<span class='alert-read-badge'>已读</span>")
+
+
+@router.post("/alerts/read-all")
+async def mark_all_alerts_read(request: Request):
+    """Marks all unread alerts, optionally within a group, as read, then reloads the list."""
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+    csrf_err = await _require_csrf(request)
+    if csrf_err:
+        return csrf_err
+    form = await request.form()
+    group_raw = str(form.get("group_id", "")).strip()
+    group_id = int(group_raw) if group_raw.lstrip("-").isdigit() else None
+    count = await request.app.state.db.mark_all_alerts_read(group_id)
+    logger.info("Marked %s alerts read group_id=%s", count, group_id)
+    target = "/alerts" + (f"?group_id={group_id}" if group_id is not None else "")
+    return RedirectResponse(target, status_code=303)
+
+
+_ALERT_COOLDOWN_MAX = 86400
+
+
+def _parse_cooldown(value) -> int:
+    """Parses a cooldown in seconds, clamped to 0..86400; malformed input becomes 0."""
+    try:
+        return max(0, min(_ALERT_COOLDOWN_MAX, int(str(value).strip() or "0")))
+    except ValueError:
+        return 0
+
+
+@router.post("/groups/{group_id}/alerts")
+async def update_group_alerts(request: Request, group_id: int):
+    """Saves per-group alert keywords, cooldown and member toggle, then re-renders the groups page."""
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+    csrf_err = await _require_csrf(request)
+    if csrf_err:
+        return csrf_err
+
+    db = request.app.state.db
+    form = await request.form()
+    updated = await db.update_group_alert_config(
+        group_id,
+        str(form.get("alert_keywords", "")),
+        _parse_cooldown(form.get("alert_cooldown_seconds", "0")),
+        form.get("alert_members_enabled") == "1",
+    )
+    if not updated:
+        return HTMLResponse("<p style='color:var(--danger)'>群组不存在</p>", status_code=404)
+    bot = request.app.state.bot
+    if bot and hasattr(bot, "_reload_alert_keywords"):
+        await bot._reload_alert_keywords()
+    context = await _groups_template_context(request)
+    context["alert_saved_group_id"] = group_id
+    return templates.TemplateResponse(request, "groups.html", context)
 
 
 @router.post("/messages/block-sender")
@@ -503,6 +664,9 @@ async def messages_page(request: Request):
 
     all_groups = await db.list_all_groups()
     gid = int(group_id) if group_id else None
+    focus_msg = _int_param(request, "msg")
+    if focus_msg is not None:
+        page = await db.get_message_page(date, gid, focus_msg, per_page)
 
     total = await db.get_message_count_by_date(date, gid)
     messages = await db.get_messages_by_date(date, gid, limit=per_page, offset=(page - 1) * per_page)
@@ -510,8 +674,7 @@ async def messages_page(request: Request):
 
     blocked = await db.get_blocked_senders()
 
-    unsummarized = await db.get_unsummarized_dates()
-    available_dates = [u["biz_date"] for u in unsummarized]
+    available_dates = await db.get_message_dates()
     if date not in available_dates:
         available_dates.insert(0, date)
 
@@ -527,6 +690,231 @@ async def messages_page(request: Request):
         "per_page": per_page,
         "blocked": blocked,
         "tab": tab,
+        "focus_msg": focus_msg,
+    })
+
+
+_EXPORT_MAX_ROWS = 100000
+
+
+def _render_messages_markdown(messages: list[dict], filters: dict, tz: ZoneInfo) -> str:
+    """Renders raw messages as a Markdown table with time, group, sender, message ID and text."""
+    scope = " · ".join(f"{k}: {v}" for k, v in filters.items() if v) or "全部"
+    lines = [
+        "# 原始消息导出",
+        "",
+        f"- 筛选: {scope}",
+        f"- 条数: {len(messages)}",
+        "",
+        "| 时间 | 群组 | 发送者 | 消息ID | 内容 |",
+        "|------|------|--------|--------|------|",
+    ]
+    for m in messages:
+        lines.append("| {} | {} | {} | {} | {} |".format(
+            datetime.fromtimestamp(m["timestamp"], tz).strftime("%Y-%m-%d %H:%M:%S"),
+            _escape_markdown_table_cell(m["group_name"]),
+            _escape_markdown_table_cell(m["sender_name"] or "Unknown"),
+            m["message_id"],
+            _escape_markdown_table_cell(m["text"]),
+        ))
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _messages_json(messages: list[dict], tz: ZoneInfo) -> list[dict]:
+    """Returns export rows with stable field names and an ISO local time."""
+    return [
+        {
+            "time": datetime.fromtimestamp(m["timestamp"], tz).isoformat(),
+            "timestamp": m["timestamp"],
+            "biz_date": m["biz_date"],
+            "group_id": m["group_id"],
+            "group_name": m["group_name"],
+            "sender_id": m["sender_id"],
+            "sender_name": m["sender_name"],
+            "message_id": m["message_id"],
+            "text": m["text"],
+        }
+        for m in messages
+    ]
+
+
+@router.get("/messages/export")
+async def export_messages(request: Request):
+    """Downloads raw messages as Markdown or JSON, filtered by date range, group and sender."""
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+
+    db = request.app.state.db
+    tz = ZoneInfo(request.app.state.config.tz)
+    fmt = request.query_params.get("format", "md")
+    if fmt not in ("md", "json"):
+        return JSONResponse({"error": f"unsupported format {fmt!r}, use md or json"}, status_code=400)
+    date_from = _date_param(request, "date_from")
+    date_to = _date_param(request, "date_to")
+    group_id = _int_param(request, "group_id")
+    sender = request.query_params.get("sender", "").strip()
+
+    messages = await db.get_messages_for_export(
+        date_from or None, date_to or None, group_id, sender or None, limit=_EXPORT_MAX_ROWS + 1
+    )
+    if len(messages) > _EXPORT_MAX_ROWS:
+        return JSONResponse(
+            {"error": f"超过 {_EXPORT_MAX_ROWS} 条，请缩小日期范围或加群组/发送者筛选"},
+            status_code=400,
+        )
+
+    name_parts = ["messages", date_from or "start", date_to or "end"]
+    if group_id is not None:
+        name_parts.append(str(group_id))
+    filename = _safe_filename_part("_".join(name_parts)) + f".{fmt}"
+    if fmt == "json":
+        body = json.dumps(_messages_json(messages, tz), ensure_ascii=False, indent=2).encode("utf-8")
+        media_type = "application/json; charset=utf-8"
+    else:
+        group_name = next((m["group_name"] for m in messages), str(group_id)) if group_id is not None else ""
+        filters = {"起始": date_from, "结束": date_to, "群组": group_name, "发送者": sender}
+        body = _render_messages_markdown(messages, filters, tz).encode("utf-8")
+        media_type = "text/markdown; charset=utf-8"
+    return StreamingResponse(io.BytesIO(body), media_type=media_type, headers=_download_headers(filename))
+
+
+_QA_RETRIEVE_LIMIT = 30
+_QA_QUESTION_MAX = 500
+_QA_REF_RE = re.compile(r"\[m:(\d+)\]")
+
+
+def _render_qa_answer(answer: str, source_ids: set[int]) -> Markup:
+    """Escapes the answer and links [m:ID] citations that point at retrieved messages."""
+    def link(m: re.Match) -> str:
+        ref_id = int(m.group(1))
+        if ref_id in source_ids:
+            return f'<a class="qa-ref" href="#hit-{ref_id}">[m:{ref_id}]</a>'
+        return m.group(0)
+
+    return Markup(_QA_REF_RE.sub(link, str(escape(answer))))
+
+
+@router.get("/qa")
+async def qa_page(request: Request):
+    """Renders the natural-language Q&A page over stored messages."""
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+    return templates.TemplateResponse(request, "qa.html", {
+        "groups": await request.app.state.db.list_all_groups(),
+    })
+
+
+@router.post("/qa")
+async def qa_answer(request: Request):
+    """Answers a question from FTS-retrieved messages and returns an HTMX fragment with sources."""
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+    csrf_err = await _require_csrf(request)
+    if csrf_err:
+        return csrf_err
+
+    from summarizer import Summarizer
+
+    db = request.app.state.db
+    form = await request.form()
+    question = str(form.get("question", "")).strip()[:_QA_QUESTION_MAX]
+    date_from = str(form.get("date_from", "")).strip()
+    date_to = str(form.get("date_to", "")).strip()
+    group_raw = str(form.get("group_id", "")).strip()
+    group_id = int(group_raw) if group_raw.lstrip("-").isdigit() else None
+    date_from = date_from if _DATE_RE.match(date_from) else None
+    date_to = date_to if _DATE_RE.match(date_to) else None
+
+    def fragment(**context):
+        return templates.TemplateResponse(request, "_qa_result.html", {"question": question, **context})
+
+    if not question:
+        return fragment(error="请输入问题")
+
+    summarizer = Summarizer(request.app.state.config, db)
+    try:
+        keywords = await summarizer.extract_keywords(question)
+    except Exception as exc:
+        logger.warning("QA keyword extraction failed: %s", type(exc).__name__)
+        return fragment(error=f"提取关键词失败：{type(exc).__name__}")
+    if not keywords:
+        keywords = split_search_terms(question)
+
+    messages, total = await db.search_messages(
+        " ".join(keywords), date_from, date_to, group_id, limit=_QA_RETRIEVE_LIMIT, any_term=True
+    )
+    logger.info("QA retrieval keywords=%d matched=%d used=%d", len(keywords), total, len(messages))
+    if not messages:
+        return fragment(keywords=keywords, error="没有检索到相关消息，无法回答。可以换个说法，或放宽日期和群组范围。")
+
+    try:
+        answer = await summarizer.answer_question(question, messages)
+    except Exception as exc:
+        logger.warning("QA answer generation failed: %s", type(exc).__name__)
+        return fragment(keywords=keywords, error=f"生成回答失败：{type(exc).__name__}")
+
+    by_id = {m["id"]: m for m in messages}
+    cited: list[dict] = []
+    for ref in _QA_REF_RE.findall(answer):
+        m = by_id.get(int(ref))
+        if m and m not in cited:
+            cited.append(m)
+    logger.info("QA answer cited=%d of %d retrieved", len(cited), len(messages))
+    sources = cited or messages[:10]
+    for m in sources:
+        m["snippet"] = _highlight_snippet(m["text"], keywords, width=300)
+        m["link"] = _message_link(m)
+    return fragment(
+        keywords=keywords,
+        answer=_render_qa_answer(answer, set(by_id) if cited else set()),
+        sources=sources,
+        cited=bool(cited),
+        retrieved=total,
+    )
+
+
+@router.get("/search")
+async def search_page(request: Request):
+    """Renders full-text message search with date range and group filters."""
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+
+    db = request.app.state.db
+    query = request.query_params.get("q", "").strip()
+    date_from = _date_param(request, "date_from")
+    date_to = _date_param(request, "date_to")
+    group_id = _int_param(request, "group_id")
+    page = max(1, _int_param(request, "page", 1))
+    per_page = 50
+
+    results: list[dict] = []
+    total = 0
+    terms = split_search_terms(query)
+    if terms:
+        results, total = await db.search_messages(
+            query, date_from or None, date_to or None, group_id,
+            limit=per_page, offset=(page - 1) * per_page,
+        )
+        for r in results:
+            r["snippet"] = _highlight_snippet(r["text"], terms)
+            r["link"] = _message_link(r)
+
+    return templates.TemplateResponse(request, "search.html", {
+        "q": query,
+        "date_from": date_from,
+        "date_to": date_to,
+        "selected_group": "" if group_id is None else str(group_id),
+        "groups": await db.list_all_groups(),
+        "results": results,
+        "total": total,
+        "page": page,
+        "total_pages": max(1, (total + per_page - 1) // per_page),
+        "fts_enabled": db.fts_enabled,
     })
 
 
@@ -674,8 +1062,13 @@ async def dashboard(request: Request):
     if summaries:
         last_ts = max(s["created_at"] for s in summaries)
         last_summary_time = datetime.fromtimestamp(last_ts, tz).strftime("%Y-%m-%d %H:%M")
+    scheduler = request.app.state.scheduler
+    next_runs = scheduler.next_run_times() if scheduler is not None else {}
 
     return templates.TemplateResponse(request, "dashboard.html", {
+        "task_overview": await db.get_summary_task_overview(),
+        "recent_tasks": await db.get_recent_summary_tasks(limit=8),
+        "next_global_run": next_runs.get("summary:global"),
         "connected": bot.is_connected if bot else False,
         "msg_count": msg_count,
         "group_count": len(groups),
@@ -1379,8 +1772,13 @@ async def save_settings(request: Request):
     for key in ("summary_cron", "summary_retention_days", "tg_push_enabled",
                 SESSION_DAYS_SETTING,
                 "system_prompt", "user_prompt", "ad_keywords", "alert_keywords",
+                "alert_cooldown_seconds",
                 "filter_bot_messages", "context_radius", "context_max_rows"):
         value = form.get(key, "")
+        if key == "alert_cooldown_seconds":
+            if key not in form:
+                continue
+            value = str(_parse_cooldown(value))
         if key == SESSION_DAYS_SETTING:
             if key not in form or str(value).strip() == "":
                 continue

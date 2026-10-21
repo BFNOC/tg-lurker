@@ -25,6 +25,73 @@ _URL_CONTEXT_RADIUS = 120
 _URL_DEDUPE_DELETE_BATCH_SIZE = 900
 _URL_SUMMARY_UNIQUE_INDEX = "idx_url_entries_summary_url_unique"
 
+_MESSAGE_COLUMNS = (
+    "m.id, m.group_id, m.group_name, m.message_id, m.sender_id, m.sender_name, m.text, m.timestamp, m.biz_date"
+)
+_SEARCH_MAX_TERMS = 8
+
+
+def _message_row(r) -> dict:
+    """Maps a _MESSAGE_COLUMNS row to a dict."""
+    return {
+        "id": r[0],
+        "group_id": r[1],
+        "group_name": r[2],
+        "message_id": r[3],
+        "sender_id": r[4],
+        "sender_name": r[5],
+        "text": r[6],
+        "timestamp": r[7],
+        "biz_date": r[8],
+    }
+
+
+_SUMMARY_TASK_COLUMNS = (
+    "id, scope, group_id, biz_date, biz_period, trigger, attempt, status, "
+    "summary_count, error, next_run_at, started_at, finished_at"
+)
+
+
+def _summary_task_row(r) -> dict:
+    """Maps a _SUMMARY_TASK_COLUMNS row to a dict."""
+    keys = [k.strip() for k in _SUMMARY_TASK_COLUMNS.split(",")]
+    return dict(zip(keys, r))
+
+
+def _escape_like(value: str) -> str:
+    """Escapes LIKE wildcards for use with ESCAPE '\\'."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def split_search_terms(query: str) -> list[str]:
+    """Splits a search query on whitespace into unique terms, capped at _SEARCH_MAX_TERMS."""
+    terms: list[str] = []
+    for term in (query or "").split():
+        if term not in terms:
+            terms.append(term)
+    return terms[:_SEARCH_MAX_TERMS]
+
+
+_MESSAGES_FTS_TRIGGERS = {
+    "trg_messages_fts_insert": """CREATE TRIGGER trg_messages_fts_insert
+        AFTER INSERT ON messages
+        BEGIN
+            INSERT INTO messages_fts(rowid, text) VALUES (NEW.id, NEW.text);
+        END""",
+    "trg_messages_fts_delete": """CREATE TRIGGER trg_messages_fts_delete
+        AFTER DELETE ON messages
+        BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', OLD.id, OLD.text);
+        END""",
+    "trg_messages_fts_update": """CREATE TRIGGER trg_messages_fts_update
+        AFTER UPDATE OF text ON messages
+        BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', OLD.id, OLD.text);
+            INSERT INTO messages_fts(rowid, text) VALUES (NEW.id, NEW.text);
+        END""",
+}
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -217,7 +284,7 @@ class Database:
         """Initializes database with path to SQLite file."""
         self._path = db_path
         self._conn: aiosqlite.Connection | None = None
-        self._temp_table_counter = 0
+        self.fts_enabled = False
 
     async def connect(self) -> None:
         """Opens connection, applies schema, and runs migrations."""
@@ -229,6 +296,9 @@ class Database:
         await self._conn.executescript(_SCHEMA)
         await self._conn.commit()
         await self._migrate()
+        interrupted = await self.reset_running_summary_tasks()
+        if interrupted:
+            logger.warning("Marked %s summary tasks left running as interrupted", interrupted)
 
     async def _migrate(self) -> None:
         """Applies incremental schema changes for new columns and indexes."""
@@ -248,6 +318,11 @@ class Database:
             "ALTER TABLE summaries ADD COLUMN biz_period TEXT NOT NULL DEFAULT 'daily'",
         )
         await self._rebuild_summaries_if_needed()
+        await self._ensure_column(
+            "summaries",
+            "covered_until",
+            "ALTER TABLE summaries ADD COLUMN covered_until INTEGER DEFAULT NULL",
+        )
         await self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_summaries_biz_date ON summaries(biz_date)"
         )
@@ -268,7 +343,199 @@ class Database:
         await self._migrate_favorites()
         await self._migrate_url_entries()
         await self._backfill_url_entries_once()
+        await self._migrate_alert_columns()
+        await self._migrate_summary_tasks()
+        await self._migrate_messages_fts()
         await self.conn.commit()
+
+    async def _migrate_alert_columns(self) -> None:
+        """Adds per-group alert rule columns and alert read state."""
+        await self._ensure_column(
+            "monitored_groups",
+            "alert_keywords",
+            "ALTER TABLE monitored_groups ADD COLUMN alert_keywords TEXT DEFAULT NULL",
+        )
+        await self._ensure_column(
+            "monitored_groups",
+            "alert_cooldown_seconds",
+            "ALTER TABLE monitored_groups ADD COLUMN alert_cooldown_seconds INTEGER NOT NULL DEFAULT 0",
+        )
+        await self._ensure_column(
+            "monitored_groups",
+            "alert_members_enabled",
+            "ALTER TABLE monitored_groups ADD COLUMN alert_members_enabled INTEGER NOT NULL DEFAULT 0",
+        )
+        await self._ensure_column(
+            "alerts",
+            "is_read",
+            "ALTER TABLE alerts ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0",
+        )
+
+    async def _migrate_summary_tasks(self) -> None:
+        """Creates summary_tasks, one row per scheduled, manual or retry attempt."""
+        await self.conn.execute(
+            """CREATE TABLE IF NOT EXISTS summary_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope TEXT NOT NULL,
+                group_id INTEGER,
+                biz_date TEXT,
+                biz_period TEXT,
+                trigger TEXT NOT NULL,
+                attempt INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'running',
+                summary_count INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                next_run_at INTEGER,
+                started_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+                finished_at INTEGER
+            )"""
+        )
+        await self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_summary_tasks_scope_started ON summary_tasks(scope, started_at DESC)"
+        )
+        await self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_summary_tasks_status ON summary_tasks(status)"
+        )
+
+    async def start_summary_task(
+        self,
+        scope: str,
+        trigger: str,
+        attempt: int = 0,
+        group_id: int | None = None,
+        biz_date: str | None = None,
+        biz_period: str | None = None,
+    ) -> int:
+        """Records the start of a summary attempt and returns its task id."""
+        cursor = await self.conn.execute(
+            """INSERT INTO summary_tasks (scope, group_id, biz_date, biz_period, trigger, attempt)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (scope, group_id, biz_date, biz_period, trigger, attempt),
+        )
+        await self.conn.commit()
+        return cursor.lastrowid
+
+    async def finish_summary_task(
+        self,
+        task_id: int,
+        status: str,
+        summary_count: int = 0,
+        error: str | None = None,
+        next_run_at: int | None = None,
+    ) -> None:
+        """Marks a summary attempt as success, skipped or failed."""
+        await self.conn.execute(
+            """UPDATE summary_tasks
+               SET status = ?, summary_count = ?, error = ?, next_run_at = ?,
+                   finished_at = strftime('%s', 'now')
+               WHERE id = ?""",
+            (status, summary_count, error, next_run_at, task_id),
+        )
+        await self.conn.commit()
+
+    async def reset_running_summary_tasks(self) -> int:
+        """Marks attempts left running by a previous process as interrupted."""
+        cursor = await self.conn.execute(
+            """UPDATE summary_tasks
+               SET status = 'interrupted', error = 'process restarted before completion',
+                   finished_at = strftime('%s', 'now')
+               WHERE status = 'running'"""
+        )
+        await self.conn.commit()
+        return cursor.rowcount
+
+    async def get_recent_summary_tasks(self, limit: int = 10) -> list[dict]:
+        """Returns the most recent summary attempts, newest first."""
+        cursor = await self.conn.execute(
+            f"SELECT {_SUMMARY_TASK_COLUMNS} FROM summary_tasks ORDER BY id DESC LIMIT ?", (limit,)
+        )
+        return [_summary_task_row(r) for r in await cursor.fetchall()]
+
+    async def get_summary_task_overview(self) -> dict:
+        """Returns the latest successful and latest failed summary attempts."""
+        overview = {}
+        for key, status in (("last_success", "success"), ("last_failure", "failed")):
+            cursor = await self.conn.execute(
+                f"SELECT {_SUMMARY_TASK_COLUMNS} FROM summary_tasks WHERE status = ? ORDER BY id DESC LIMIT 1",
+                (status,),
+            )
+            row = await cursor.fetchone()
+            overview[key] = _summary_task_row(row) if row else None
+        return overview
+
+    async def get_latest_group_summary_tasks(self) -> dict[int, dict]:
+        """Returns the latest per-group (custom cron) summary attempt keyed by group_id."""
+        cursor = await self.conn.execute(
+            f"""SELECT {_SUMMARY_TASK_COLUMNS} FROM summary_tasks
+                WHERE id IN (
+                    SELECT MAX(id) FROM summary_tasks WHERE group_id IS NOT NULL GROUP BY group_id
+                )"""
+        )
+        return {row["group_id"]: row for row in map(_summary_task_row, await cursor.fetchall())}
+
+    async def _migrate_messages_fts(self) -> None:
+        """Creates the trigram FTS index over messages, kept in sync by triggers.
+
+        unicode61 does not segment CJK, so trigram is required for Chinese substring search.
+        Table, triggers and the initial rebuild commit as one transaction: a crash mid-rebuild
+        leaves no table, so the next start rebuilds instead of trusting a half-empty index.
+        On SQLite builds without trigram (< 3.34), search falls back to LIKE.
+        """
+        cursor = await self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'"
+        )
+        if await cursor.fetchone() is not None:
+            await self._check_existing_messages_fts()
+            return
+
+        if self.conn.in_transaction:
+            await self.conn.commit()
+        await self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            await self.conn.execute(
+                """CREATE VIRTUAL TABLE messages_fts USING fts5(
+                       text, content='messages', content_rowid='id', tokenize='trigram'
+                   )"""
+            )
+            for ddl in _MESSAGES_FTS_TRIGGERS.values():
+                await self.conn.execute(ddl)
+            await self.conn.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
+            await self.conn.commit()
+        except sqlite3.OperationalError as e:
+            await self.conn.rollback()
+            logger.error(
+                "FTS5 trigram unavailable on SQLite %s, search will use LIKE: %s",
+                sqlite3.sqlite_version, e,
+            )
+            return
+        except Exception:
+            await self.conn.rollback()
+            raise
+        cursor = await self.conn.execute("SELECT COUNT(*) FROM messages")
+        row = await cursor.fetchone()
+        logger.info("Built messages_fts index for %s existing messages", row[0])
+        self.fts_enabled = True
+
+    async def _check_existing_messages_fts(self) -> None:
+        """Verifies an existing FTS index is usable on this SQLite build.
+
+        If the DB was created by a build with trigram but is now opened by one without,
+        the triggers would make every message insert fail. Drop them and use LIKE instead.
+        """
+        try:
+            await self.conn.execute("SELECT rowid FROM messages_fts WHERE messages_fts MATCH '\"abc\"' LIMIT 0")
+        except sqlite3.OperationalError as e:
+            for name in _MESSAGES_FTS_TRIGGERS:
+                await self.conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            await self.conn.commit()
+            logger.error(
+                "messages_fts unusable on SQLite %s, dropped sync triggers, search will use LIKE: %s",
+                sqlite3.sqlite_version, e,
+            )
+            return
+        for ddl in _MESSAGES_FTS_TRIGGERS.values():
+            await self.conn.execute(ddl.replace("CREATE TRIGGER", "CREATE TRIGGER IF NOT EXISTS", 1))
+        self.fts_enabled = True
 
     async def _migrate_favorites(self) -> None:
         """Creates summary_favorites table and indexes if they don't exist."""
@@ -543,6 +810,120 @@ class Database:
             for r in rows
         ]
 
+    @staticmethod
+    def _message_filters(
+        date_from: str | None = None,
+        date_to: str | None = None,
+        group_id: int | None = None,
+        sender: str | None = None,
+    ) -> tuple[list[str], list]:
+        """Builds WHERE clauses over alias m for date range, group and sender name/id filters."""
+        clauses: list[str] = []
+        params: list = []
+        if date_from:
+            clauses.append("m.biz_date >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append("m.biz_date <= ?")
+            params.append(date_to)
+        if group_id is not None:
+            clauses.append("m.group_id = ?")
+            params.append(group_id)
+        if sender:
+            clauses.append("(m.sender_name LIKE ? ESCAPE '\\' OR CAST(m.sender_id AS TEXT) = ?)")
+            params.extend([f"%{_escape_like(sender)}%", sender])
+        return clauses, params
+
+    async def search_messages(
+        self,
+        query: str,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        group_id: int | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        any_term: bool = False,
+    ) -> tuple[list[dict], int]:
+        """Searches message text, newest first. Returns (rows, total).
+
+        Terms of 3+ characters use the trigram FTS index; shorter terms, or a build
+        without FTS, use LIKE. Terms are ANDed unless any_term is set.
+        """
+        terms = split_search_terms(query)
+        if not terms:
+            return [], 0
+        term_clauses: list[str] = []
+        params: list = []
+        for term in terms:
+            if self.fts_enabled and len(term) >= 3:
+                term_clauses.append("m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)")
+                params.append('"' + term.replace('"', '""') + '"')
+            else:
+                term_clauses.append("m.text LIKE ? ESCAPE '\\'")
+                params.append(f"%{_escape_like(term)}%")
+        clauses, filter_params = self._message_filters(date_from, date_to, group_id)
+        clauses.insert(0, "(" + (" OR " if any_term else " AND ").join(term_clauses) + ")")
+        params.extend(filter_params)
+        where = " AND ".join(clauses)
+
+        cursor = await self.conn.execute(f"SELECT COUNT(*) FROM messages m WHERE {where}", params)
+        total = (await cursor.fetchone())[0]
+        cursor = await self.conn.execute(
+            f"""SELECT {_MESSAGE_COLUMNS} FROM messages m WHERE {where}
+                ORDER BY m.timestamp DESC, m.id DESC LIMIT ? OFFSET ?""",
+            [*params, limit, offset],
+        )
+        return [_message_row(r) for r in await cursor.fetchall()], total
+
+    async def get_messages_by_ids(self, ids: list[int]) -> list[dict]:
+        """Fetches messages by messages.id, newest first."""
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        cursor = await self.conn.execute(
+            f"""SELECT {_MESSAGE_COLUMNS} FROM messages m WHERE m.id IN ({placeholders})
+                ORDER BY m.timestamp DESC, m.id DESC""",
+            ids,
+        )
+        return [_message_row(r) for r in await cursor.fetchall()]
+
+    async def get_messages_for_export(
+        self,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        group_id: int | None = None,
+        sender: str | None = None,
+        limit: int = 100000,
+    ) -> list[dict]:
+        """Fetches messages for raw export in chronological order, at most limit rows."""
+        clauses, params = self._message_filters(date_from, date_to, group_id, sender)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cursor = await self.conn.execute(
+            f"""SELECT {_MESSAGE_COLUMNS} FROM messages m {where}
+                ORDER BY m.timestamp ASC, m.id ASC LIMIT ?""",
+            [*params, limit],
+        )
+        return [_message_row(r) for r in await cursor.fetchall()]
+
+    async def get_message_dates(self) -> list[str]:
+        """Returns all business dates that still have stored messages, newest first."""
+        cursor = await self.conn.execute(
+            "SELECT DISTINCT biz_date FROM messages ORDER BY biz_date DESC"
+        )
+        return [r[0] for r in await cursor.fetchall()]
+
+    async def get_message_page(
+        self, biz_date: str, group_id: int | None, message_id: int, per_page: int
+    ) -> int:
+        """Returns the 1-based page of a message in get_messages_by_date ordering."""
+        sql = "SELECT COUNT(*) FROM messages WHERE biz_date = ? AND message_id > ?"
+        params: list = [biz_date, message_id]
+        if group_id is not None:
+            sql += " AND group_id = ?"
+            params.append(group_id)
+        cursor = await self.conn.execute(sql, params)
+        return (await cursor.fetchone())[0] // per_page + 1
+
     async def get_message_count_by_date(self, biz_date: str, group_id: int | None = None) -> int:
         """Returns total message count for a business date, optionally filtered by group."""
         if group_id is not None:
@@ -557,17 +938,26 @@ class Database:
         row = await cursor.fetchone()
         return row[0] if row else 0
 
-    async def delete_messages_by_date(self, biz_date: str, before_timestamp: int | None = None) -> int:
-        """Deletes messages for a business date, optionally only those at or before a timestamp. Returns count deleted."""
-        if before_timestamp is not None:
-            cursor = await self.conn.execute(
-                "DELETE FROM messages WHERE biz_date = ? AND timestamp <= ?",
-                (biz_date, before_timestamp),
-            )
-        else:
-            cursor = await self.conn.execute(
-                "DELETE FROM messages WHERE biz_date = ?", (biz_date,)
-            )
+    async def delete_expired_messages(self, cutoff_date: str) -> int:
+        """Deletes messages before cutoff_date covered by an auto summary of the same group/date.
+
+        A message counts as covered when its timestamp is at or before the summary's
+        covered_until (created_at for summaries written before that column existed).
+        Messages after the last covered point, e.g. a failed tail, are never auto-deleted.
+        Must run before delete_expired_summaries, otherwise the EXISTS check no longer matches.
+        Returns count deleted.
+        """
+        cursor = await self.conn.execute(
+            """DELETE FROM messages WHERE biz_date < ?
+               AND EXISTS (
+                   SELECT 1 FROM summaries s
+                   WHERE s.biz_date = messages.biz_date
+                     AND s.group_id = messages.group_id
+                     AND s.biz_period NOT LIKE 'manual_%'
+                     AND messages.timestamp <= COALESCE(s.covered_until, s.created_at)
+               )""",
+            (cutoff_date,),
+        )
         await self.conn.commit()
         return cursor.rowcount
 
@@ -694,14 +1084,19 @@ class Database:
         message_count: int,
         summary_text: str,
         biz_period: str = "daily",
+        covered_until: int | None = None,
     ) -> int | None:
-        """Inserts a summary row, returning its id. Returns None on duplicate (biz_date, group_id, biz_period)."""
+        """Inserts a summary row, returning its id. Returns None on duplicate (biz_date, group_id, biz_period).
+
+        covered_until is the newest message timestamp fed to the LLM; retention cleanup only
+        deletes messages at or before it.
+        """
         try:
             cursor = await self.conn.execute(
                 """INSERT INTO summaries
-                   (biz_date, biz_period, group_id, group_name, message_count, summary_text)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (biz_date, biz_period, group_id, group_name, message_count, summary_text),
+                   (biz_date, biz_period, group_id, group_name, message_count, summary_text, covered_until)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (biz_date, biz_period, group_id, group_name, message_count, summary_text, covered_until),
             )
             summary_id = cursor.lastrowid
             await self.sync_url_entries_for_source(
@@ -1120,19 +1515,6 @@ class Database:
         )
         rows = await cursor.fetchall()
         return [{"group_id": r[0], "group_name": r[1]} for r in rows]
-
-    async def get_context_message_ids_for_group_date(self, biz_date: str, group_id: int) -> set[int]:
-        """Returns message IDs already stored in context windows for a group and date."""
-        cursor = await self.conn.execute(
-            """SELECT DISTINCT cm.message_id
-               FROM context_messages cm
-               JOIN context_windows cw ON cw.id = cm.window_id
-               JOIN summaries s ON s.id = cw.summary_id
-               WHERE s.biz_date = ? AND cw.group_id = ?""",
-            (biz_date, group_id),
-        )
-        rows = await cursor.fetchall()
-        return {r[0] for r in rows}
 
     async def toggle_group(self, group_id: int, is_active: bool) -> None:
         """Enables or disables monitoring for a group."""
@@ -1592,12 +1974,28 @@ class Database:
         )
         await self.conn.commit()
 
-    async def get_alerts(self, limit: int = 50, offset: int = 0) -> list[dict]:
+    @staticmethod
+    def _alert_filters(is_read: bool | None, group_id: int | None) -> tuple[str, list]:
+        """Builds the WHERE clause for alert read-state and group filters."""
+        clauses: list[str] = []
+        params: list = []
+        if is_read is not None:
+            clauses.append("is_read = ?")
+            params.append(1 if is_read else 0)
+        if group_id is not None:
+            clauses.append("group_id = ?")
+            params.append(group_id)
+        return (f"WHERE {' AND '.join(clauses)}" if clauses else ""), params
+
+    async def get_alerts(
+        self, limit: int = 50, offset: int = 0, is_read: bool | None = None, group_id: int | None = None
+    ) -> list[dict]:
         """Fetches alerts in reverse chronological order with pagination."""
+        where, params = self._alert_filters(is_read, group_id)
         cursor = await self.conn.execute(
-            """SELECT id, group_name, sender_name, keywords, message_text, created_at
-               FROM alerts ORDER BY created_at DESC LIMIT ? OFFSET ?""",
-            (limit, offset),
+            f"""SELECT id, group_name, sender_name, keywords, message_text, created_at, is_read, group_id
+               FROM alerts {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?""",
+            [*params, limit, offset],
         )
         rows = await cursor.fetchall()
         return [
@@ -1608,15 +2006,68 @@ class Database:
                 "keywords": r[3],
                 "message_text": r[4],
                 "created_at": r[5],
+                "is_read": bool(r[6]),
+                "group_id": r[7],
             }
             for r in rows
         ]
 
-    async def get_alert_count(self) -> int:
-        """Returns total number of alerts."""
-        cursor = await self.conn.execute("SELECT COUNT(*) FROM alerts")
+    async def get_alert_count(self, is_read: bool | None = None, group_id: int | None = None) -> int:
+        """Returns the number of alerts matching the filters."""
+        where, params = self._alert_filters(is_read, group_id)
+        cursor = await self.conn.execute(f"SELECT COUNT(*) FROM alerts {where}", params)
         row = await cursor.fetchone()
         return row[0] if row else 0
+
+    async def mark_alert_read(self, alert_id: int) -> bool:
+        """Marks one alert as read. Returns True if it existed and was unread."""
+        cursor = await self.conn.execute(
+            "UPDATE alerts SET is_read = 1 WHERE id = ? AND is_read = 0", (alert_id,)
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def mark_all_alerts_read(self, group_id: int | None = None) -> int:
+        """Marks all unread alerts, optionally within one group, as read. Returns count updated."""
+        sql = "UPDATE alerts SET is_read = 1 WHERE is_read = 0"
+        params: list = []
+        if group_id is not None:
+            sql += " AND group_id = ?"
+            params.append(group_id)
+        cursor = await self.conn.execute(sql, params)
+        await self.conn.commit()
+        return cursor.rowcount
+
+    async def get_group_alert_configs(self) -> dict[int, dict]:
+        """Returns per-group alert rules keyed by group_id.
+
+        keywords is a lowercased list (empty = use global keywords); cooldown_seconds 0 = use global.
+        """
+        cursor = await self.conn.execute(
+            "SELECT group_id, alert_keywords, alert_cooldown_seconds, alert_members_enabled FROM monitored_groups"
+        )
+        return {
+            r[0]: {
+                "keywords": [k.strip().lower() for k in (r[1] or "").split("\n") if k.strip()],
+                "keywords_raw": r[1] or "",
+                "cooldown_seconds": r[2] or 0,
+                "members_enabled": bool(r[3]),
+            }
+            for r in await cursor.fetchall()
+        }
+
+    async def update_group_alert_config(
+        self, group_id: int, keywords_raw: str, cooldown_seconds: int, members_enabled: bool
+    ) -> bool:
+        """Updates a group's alert rules. Returns False if the group does not exist."""
+        cursor = await self.conn.execute(
+            """UPDATE monitored_groups
+               SET alert_keywords = ?, alert_cooldown_seconds = ?, alert_members_enabled = ?
+               WHERE group_id = ?""",
+            (keywords_raw.strip() or None, cooldown_seconds, 1 if members_enabled else 0, group_id),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
 
     # --- sender profiles / Bio queue ---
 
@@ -2100,53 +2551,6 @@ class Database:
             {"group_id": r[0], "message_id": r[1], "sender_name": r[2], "text": r[3], "timestamp": r[4]}
             for r in rows
         ]
-
-    async def delete_messages_except_context(
-        self, biz_date: str, before_timestamp: int | None, keep_message_ids: set[int], group_id: int
-    ) -> int:
-        """Deletes messages for a group/date, preserving those in keep_message_ids. Returns count deleted."""
-        if not keep_message_ids:
-            if before_timestamp is not None:
-                cursor = await self.conn.execute(
-                    "DELETE FROM messages WHERE biz_date = ? AND group_id = ? AND timestamp <= ?",
-                    (biz_date, group_id, before_timestamp),
-                )
-            else:
-                cursor = await self.conn.execute(
-                    "DELETE FROM messages WHERE biz_date = ? AND group_id = ?",
-                    (biz_date, group_id),
-                )
-            await self.conn.commit()
-            return cursor.rowcount
-
-        self._temp_table_counter += 1
-        table_name = f"_keep_ids_{self._temp_table_counter}"
-        await self.conn.execute(f"CREATE TEMP TABLE {table_name} (message_id INTEGER PRIMARY KEY)")
-        try:
-            batch_size = 900
-            keep_list = [(int(mid),) for mid in keep_message_ids]
-            for i in range(0, len(keep_list), batch_size):
-                await self.conn.executemany(
-                    f"INSERT OR IGNORE INTO {table_name} (message_id) VALUES (?)",
-                    keep_list[i:i + batch_size],
-                )
-
-            if before_timestamp is not None:
-                cursor = await self.conn.execute(
-                    f"""DELETE FROM messages WHERE biz_date = ? AND group_id = ? AND timestamp <= ?
-                       AND message_id NOT IN (SELECT message_id FROM {table_name})""",
-                    (biz_date, group_id, before_timestamp),
-                )
-            else:
-                cursor = await self.conn.execute(
-                    f"""DELETE FROM messages WHERE biz_date = ? AND group_id = ?
-                       AND message_id NOT IN (SELECT message_id FROM {table_name})""",
-                    (biz_date, group_id),
-                )
-            await self.conn.commit()
-            return cursor.rowcount
-        finally:
-            await self.conn.execute(f"DROP TABLE IF EXISTS {table_name}")
 
     async def get_context_storage_count(self) -> int:
         """Returns total number of context messages across all windows."""
