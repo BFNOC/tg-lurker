@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import mimetypes
+import os
 import random
+import tempfile
 import time
 from contextlib import suppress
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from telethon import TelegramClient, events
-from telethon.errors import FloodWaitError
+from telethon.errors import ChatForwardsRestrictedError, FloodWaitError
 from telethon.tl import functions
-from telethon.tl.types import Channel, Chat, InputPeerUser, InputUser, User
+from telethon.tl.types import Channel, Chat, InputPeerUser, InputUser, MessageMediaDocument, User
 
 from config import Config
 from database import Database
@@ -64,6 +68,10 @@ class Bot:
         self._bio_pause_until = 0.0
         self._bio_fetch_count_today = 0
         self._bio_fetch_day = ""
+        self._video_configs: dict[int, dict] = {}
+        self._video_tasks: set[asyncio.Task] = set()
+        # ponytail: one fallback download at a time; parallelize if several protected groups queue up.
+        self._video_download_lock = asyncio.Lock()
 
     @property
     def client(self) -> TelegramClient:
@@ -130,6 +138,7 @@ class Bot:
         await self._sync_groups()
         await self._rebuild_dedup()
         await self._reload_alert_keywords()
+        await self._reload_video_configs()
         await self._reload_filter_bots()
         await self._db.reset_running_bio_tasks()
 
@@ -179,6 +188,16 @@ class Bot:
             f"Alert rules loaded: global_keywords={len(self._alert_keywords)} cooldown={self._alert_cooldown}s "
             f"group_keyword_overrides={overrides} member_alert_groups={members}"
         )
+
+    async def _reload_video_configs(self) -> None:
+        """Reloads per-group video archive rules."""
+        self._video_configs = await self._db.get_group_video_configs()
+        enabled = {
+            gid: f"{c['times_raw'] or 'all-day'} +{c['window_minutes']}min <={c['max_mb']}MB"
+            for gid, c in self._video_configs.items()
+            if c["enabled"]
+        }
+        logger.info(f"Video archive rules loaded: enabled_groups={len(enabled)} {enabled}")
 
     async def _reload_filter_bots(self) -> None:
         """Reloads the bot message filter toggle from the settings table."""
@@ -520,7 +539,112 @@ class Bot:
             if chat_id not in active_ids:
                 return
             group_name = getattr(chat, "title", None) or str(chat_id)
+            video_cfg = self._video_configs.get(chat_id)
+            # _running is rechecked after the awaits above so stop() can't miss a task created mid-shutdown.
+            if self._running and video_cfg and video_cfg["enabled"] and self._is_video(event.message):
+                task = asyncio.create_task(self._archive_video(event.message, group_name, video_cfg))
+                self._video_tasks.add(task)
+                task.add_done_callback(self._video_tasks.discard)
             await self._process_message(event.message, group_name)
+
+    @staticmethod
+    def _is_video(message) -> bool:
+        """True for videos, round videos and video files; GIFs, video stickers and link previews excluded."""
+        file = message.file
+        if not isinstance(message.media, MessageMediaDocument) or not file or message.gif or message.sticker:
+            return False
+        return (file.mime_type or "").startswith("video/")
+
+    def _video_skip_reason(self, message, cfg: dict) -> str | None:
+        """Returns why a video should not be archived, or None to archive it."""
+        size_mb = (message.file.size or 0) / 1048576
+        if cfg["max_mb"] and size_mb > cfg["max_mb"]:
+            return f"size {size_mb:.1f}MB > limit {cfg['max_mb']}MB"
+        if cfg["times"]:
+            local = message.date.astimezone(self._tz)
+            minute = local.hour * 60 + local.minute
+            if not any((minute - start) % 1440 < cfg["window_minutes"] for start in cfg["times"]):
+                return f"sent at {local:%H:%M}, outside {cfg['times_raw']} +{cfg['window_minutes']}min"
+        return None
+
+    async def _archive_video(self, message, group_name: str, cfg: dict) -> None:
+        """Forwards a video to Saved Messages so it survives a later recall.
+
+        Groups with "restrict saving content" reject forwards; those videos are
+        downloaded and re-uploaded instead.
+        """
+        size_mb = (message.file.size or 0) / 1048576
+        tag = f"group={group_name!r}({message.chat_id}) msg={message.id} size={size_mb:.1f}MB"
+        try:
+            skip = self._video_skip_reason(message, cfg)
+            if not skip and message.sender_id and await self._db.is_sender_blocked(message.sender_id):
+                skip = "sender blocked"
+            if not skip and await self._db.is_video_archived(message.chat_id, message.id):
+                skip = "already archived"
+            if skip:
+                logger.info(f"Video skipped {tag}: {skip}")
+                return
+            try:
+                result = await self._client.forward_messages("me", message)
+            except ChatForwardsRestrictedError:
+                logger.info(f"Video forward restricted {tag}, falling back to download and re-upload")
+                if await self._reupload_video(message, group_name, tag):
+                    await self._db.mark_video_archived(message.chat_id, message.id)
+                return
+            except Exception as e:
+                age = self._message_age(message)
+                logger.warning(f"Video forward failed {tag} age={age:.1f}s: {type(e).__name__}: {e}")
+                return
+            if not result:
+                logger.warning(f"Video forward returned empty result {tag}: {result!r}")
+                return
+            await self._db.mark_video_archived(message.chat_id, message.id)
+            logger.info(f"Video archived to Saved Messages {tag} age={self._message_age(message):.1f}s")
+        except Exception as e:
+            logger.exception(f"Video archive crashed {tag}: {type(e).__name__}: {e}")
+
+    @staticmethod
+    def _message_age(message) -> float:
+        """Seconds since the message was sent; shows how close an archive came to a timed deletion."""
+        return time.time() - message.date.timestamp()
+
+    async def _reupload_video(self, message, group_name: str, tag: str) -> bool:
+        """Downloads a protected video into a temp dir beside the database and sends it to Saved Messages."""
+        local = message.date.astimezone(self._tz)
+        header = f"{group_name} · {local:%Y-%m-%d %H:%M}"
+        # Caption cap is 1024 for non-premium; 1000 leaves room for UTF-16 surrogate pairs.
+        caption = f"{header}\n{message.raw_text or ''}"[:1000].strip()
+        ext = mimetypes.guess_extension(message.file.mime_type or "") or ".mp4"
+        async with self._video_download_lock:
+            started = time.monotonic()
+            with tempfile.TemporaryDirectory(dir=Path(self._config.db_path).parent, prefix="video-") as tmp:
+                try:
+                    # Explicit name: telethon joins the uploader's filename onto a bare dir unsanitized.
+                    path = await self._client.download_media(message, file=os.path.join(tmp, f"video{ext}"))
+                except Exception as e:
+                    elapsed = time.monotonic() - started
+                    logger.warning(f"Video download failed {tag} after {elapsed:.0f}s: {type(e).__name__}: {e}")
+                    return False
+                if not path or not os.path.exists(path):
+                    media = type(message.media).__name__
+                    logger.warning(f"Video download returned no file {tag}: path={path!r} media={media}")
+                    return False
+                elapsed = time.monotonic() - started
+                logger.info(f"Video downloaded {tag} bytes={os.path.getsize(path)} in {elapsed:.0f}s")
+                try:
+                    await self._client.send_file(
+                        "me",
+                        path,
+                        caption=caption,
+                        parse_mode=None,
+                        attributes=message.document.attributes,
+                        supports_streaming=True,
+                    )
+                except Exception as e:
+                    logger.warning(f"Video re-upload failed {tag}: {type(e).__name__}: {e}")
+                    return False
+        logger.info(f"Video re-uploaded to Saved Messages {tag} in {time.monotonic() - started:.0f}s")
+        return True
 
     async def _process_message(self, message, group_name: str) -> None:
         """Processes a single Telegram message: deduplicates, checks alerts, and persists it.
@@ -602,6 +726,9 @@ class Bot:
             with suppress(asyncio.CancelledError):
                 await self._bio_worker_task
             self._bio_worker_task = None
+        for task in list(self._video_tasks):
+            task.cancel()
+        await asyncio.gather(*self._video_tasks, return_exceptions=True)
         if self._client:
             await self._client.disconnect()
         logger.info("Bot stopped")

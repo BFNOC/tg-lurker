@@ -13,7 +13,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from markupsafe import Markup, escape
 
-from database import split_search_terms
+from database import VIDEO_MAX_MB_DEFAULT, VIDEO_WINDOW_DEFAULT, split_search_terms
 from web import templates
 from web.auth import (
     SESSION_DAYS_SETTING,
@@ -396,9 +396,14 @@ async def _groups_template_context(request: Request) -> dict:
     next_runs = scheduler.next_run_times() if scheduler is not None else {}
     latest_tasks = await db.get_latest_group_summary_tasks()
     alert_configs = await db.get_group_alert_configs()
+    video_configs = await db.get_group_video_configs()
     for group in groups:
         group["alert"] = alert_configs.get(
             group["group_id"], {"keywords_raw": "", "cooldown_seconds": 0, "members_enabled": False}
+        )
+        group["video"] = video_configs.get(
+            group["group_id"],
+            {"enabled": False, "times_raw": "", "window_minutes": VIDEO_WINDOW_DEFAULT, "max_mb": VIDEO_MAX_MB_DEFAULT},
         )
         job_id = f"summary:group:{group['group_id']}" if group.get("summary_cron") else "summary:global"
         group["next_run_at"] = next_runs.get(job_id)
@@ -601,6 +606,48 @@ async def update_group_alerts(request: Request, group_id: int):
         await bot._reload_alert_keywords()
     context = await _groups_template_context(request)
     context["alert_saved_group_id"] = group_id
+    return templates.TemplateResponse(request, "groups.html", context)
+
+
+def _parse_int(value, default: int, low: int, high: int) -> int:
+    """Parses an int clamped to low..high; malformed input becomes default."""
+    try:
+        return max(low, min(high, int(str(value).strip())))
+    except ValueError:
+        return default
+
+
+@router.post("/groups/{group_id}/videos")
+async def update_group_videos(request: Request, group_id: int):
+    """Saves per-group video archive toggle, time windows and size cap, then re-renders the groups page."""
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+    csrf_err = await _require_csrf(request)
+    if csrf_err:
+        return csrf_err
+
+    db = request.app.state.db
+    form = await request.form()
+    try:
+        updated = await db.update_group_video_config(
+            group_id,
+            form.get("video_save_enabled") == "1",
+            str(form.get("video_save_times", "")),
+            _parse_int(form.get("video_save_window_minutes", ""), VIDEO_WINDOW_DEFAULT, 1, 180),
+            _parse_int(form.get("video_save_max_mb", ""), VIDEO_MAX_MB_DEFAULT, 1, 4096),
+        )
+    except ValueError as e:
+        context = await _groups_template_context(request)
+        context.update({"video_saved_group_id": group_id, "video_error": str(e)})
+        return templates.TemplateResponse(request, "groups.html", context)
+    if not updated:
+        return HTMLResponse("<p style='color:var(--danger)'>群组不存在</p>", status_code=404)
+    bot = request.app.state.bot
+    if bot and hasattr(bot, "_reload_video_configs"):
+        await bot._reload_video_configs()
+    context = await _groups_template_context(request)
+    context["video_saved_group_id"] = group_id
     return templates.TemplateResponse(request, "groups.html", context)
 
 

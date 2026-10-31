@@ -72,6 +72,35 @@ def split_search_terms(query: str) -> list[str]:
     return terms[:_SEARCH_MAX_TERMS]
 
 
+VIDEO_WINDOW_DEFAULT = 15
+VIDEO_MAX_MB_DEFAULT = 2048
+
+_CLOCK_SEPARATORS = re.compile(r"[\s,，、;；]+")
+_CLOCK_TIME = re.compile(r"^(\d{1,2})[:：.](\d{2})$")
+
+
+def parse_clock_times(raw: str) -> list[int]:
+    """Parses "19:30, 21.00，24:00" into sorted unique minutes of day; 24:00 means 00:00.
+
+    Raises ValueError naming the first invalid entry.
+    """
+    minutes: set[int] = set()
+    for item in _CLOCK_SEPARATORS.split((raw or "").strip()):
+        if not item:
+            continue
+        match = _CLOCK_TIME.match(item)
+        hour, minute = (int(match.group(1)), int(match.group(2))) if match else (-1, -1)
+        if not (0 <= hour <= 24 and 0 <= minute <= 59) or (hour == 24 and minute):
+            raise ValueError(f"无效时间: {item!r}，格式应为 HH:MM")
+        minutes.add((hour * 60 + minute) % 1440)
+    return sorted(minutes)
+
+
+def format_clock_times(minutes: list[int]) -> str:
+    """Formats minutes of day back to "HH:MM, HH:MM"."""
+    return ", ".join(f"{m // 60:02d}:{m % 60:02d}" for m in minutes)
+
+
 _MESSAGES_FTS_TRIGGERS = {
     "trg_messages_fts_insert": """CREATE TRIGGER trg_messages_fts_insert
         AFTER INSERT ON messages
@@ -158,6 +187,14 @@ CREATE TABLE IF NOT EXISTS blocked_senders (
     sender_name TEXT,
     reason TEXT NOT NULL DEFAULT 'ad',
     blocked_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+);
+
+-- ponytail: never pruned, rows are tiny; add retention if it ever matters.
+CREATE TABLE IF NOT EXISTS archived_videos (
+    group_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    archived_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+    PRIMARY KEY (group_id, message_id)
 );
 
 CREATE TABLE IF NOT EXISTS alerts (
@@ -344,6 +381,7 @@ class Database:
         await self._migrate_url_entries()
         await self._backfill_url_entries_once()
         await self._migrate_alert_columns()
+        await self._migrate_video_columns()
         await self._migrate_summary_tasks()
         await self._migrate_messages_fts()
         await self.conn.commit()
@@ -370,6 +408,18 @@ class Database:
             "is_read",
             "ALTER TABLE alerts ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0",
         )
+
+    async def _migrate_video_columns(self) -> None:
+        """Adds per-group video archive columns: toggle, time windows and size cap."""
+        for column, ddl in (
+            ("video_save_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("video_save_times", "TEXT DEFAULT NULL"),
+            ("video_save_window_minutes", f"INTEGER NOT NULL DEFAULT {VIDEO_WINDOW_DEFAULT}"),
+            ("video_save_max_mb", f"INTEGER NOT NULL DEFAULT {VIDEO_MAX_MB_DEFAULT}"),
+        ):
+            await self._ensure_column(
+                "monitored_groups", column, f"ALTER TABLE monitored_groups ADD COLUMN {column} {ddl}"
+            )
 
     async def _migrate_summary_tasks(self) -> None:
         """Creates summary_tasks, one row per scheduled, manual or retry attempt."""
@@ -2068,6 +2118,61 @@ class Database:
         )
         await self.conn.commit()
         return cursor.rowcount > 0
+
+    async def get_group_video_configs(self) -> dict[int, dict]:
+        """Returns per-group video archive rules keyed by group_id.
+
+        times is a list of window start minutes of day; empty = archive all day.
+        """
+        cursor = await self.conn.execute(
+            """SELECT group_id, video_save_enabled, video_save_times,
+                      video_save_window_minutes, video_save_max_mb
+               FROM monitored_groups"""
+        )
+        configs = {}
+        for r in await cursor.fetchall():
+            try:
+                times = parse_clock_times(r[2] or "")
+            except ValueError as e:
+                logger.warning("Group %s has invalid video_save_times %r, archiving all day: %s", r[0], r[2], e)
+                times = []
+            configs[r[0]] = {
+                "enabled": bool(r[1]),
+                "times": times,
+                "times_raw": format_clock_times(times),
+                "window_minutes": r[3],
+                "max_mb": r[4],
+            }
+        return configs
+
+    async def update_group_video_config(
+        self, group_id: int, enabled: bool, times_raw: str, window_minutes: int, max_mb: int
+    ) -> bool:
+        """Updates a group's video archive rules. Raises ValueError on bad times; False if no such group."""
+        times = format_clock_times(parse_clock_times(times_raw))
+        cursor = await self.conn.execute(
+            """UPDATE monitored_groups
+               SET video_save_enabled = ?, video_save_times = ?,
+                   video_save_window_minutes = ?, video_save_max_mb = ?
+               WHERE group_id = ?""",
+            (1 if enabled else 0, times or None, window_minutes, max_mb, group_id),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def is_video_archived(self, group_id: int, message_id: int) -> bool:
+        """True if this video was already sent to Saved Messages (guards catch-up replays)."""
+        cursor = await self.conn.execute(
+            "SELECT 1 FROM archived_videos WHERE group_id = ? AND message_id = ?", (group_id, message_id)
+        )
+        return await cursor.fetchone() is not None
+
+    async def mark_video_archived(self, group_id: int, message_id: int) -> None:
+        """Records a video as sent to Saved Messages."""
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO archived_videos (group_id, message_id) VALUES (?, ?)", (group_id, message_id)
+        )
+        await self.conn.commit()
 
     # --- sender profiles / Bio queue ---
 

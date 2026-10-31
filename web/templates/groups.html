@@ -169,6 +169,30 @@
                                     <button type="submit" class="btn btn-sm">保存告警规则</button>
                                 </form>
                             </details>
+                            <details class="alert-config"{% if video_saved_group_id == g.group_id %} open{% endif %}>
+                                <summary>
+                                    视频存档：{% if g.video.enabled %}开启 · {{ g.video.times_raw or "全天" }}{% if g.video.times_raw %} 后 {{ g.video.window_minutes }} 分钟{% endif %} · ≤{{ g.video.max_mb }}MB{% else %}关闭{% endif %}
+                                </summary>
+                                <form hx-post="/groups/{{ g.group_id }}/videos"
+                                      hx-target="#group-row-{{ g.group_id }}"
+                                      hx-select="#group-row-{{ g.group_id }}"
+                                      hx-swap="outerHTML">
+                                    <label class="alert-members">
+                                        <input type="checkbox" name="video_save_enabled" value="1" {% if g.video.enabled %}checked{% endif %}>
+                                        转发视频到收藏夹
+                                    </label>
+                                    <label for="video-times-{{ g.group_id }}">时间点（逗号分隔，如 19:30, 21:00, 24:00；留空为全天）</label>
+                                    <input id="video-times-{{ g.group_id }}" type="text" name="video_save_times" value="{{ g.video.times_raw }}">
+                                    <label for="video-window-{{ g.group_id }}">每个时间点后的分钟数</label>
+                                    <input id="video-window-{{ g.group_id }}" type="number" name="video_save_window_minutes" min="1" max="180" value="{{ g.video.window_minutes }}">
+                                    <label for="video-max-{{ g.group_id }}">单个视频上限（MB）</label>
+                                    <input id="video-max-{{ g.group_id }}" type="number" name="video_save_max_mb" min="1" max="4096" value="{{ g.video.max_mb }}">
+                                    {% if video_error and video_saved_group_id == g.group_id %}
+                                    <span class="frequency-error">{{ video_error }}</span>
+                                    {% endif %}
+                                    <button type="submit" class="btn btn-sm">保存视频存档</button>
+                                </form>
+                            </details>
                         </div>
                     </td>
                     <td class="group-id">{{ g.group_id }}</td>

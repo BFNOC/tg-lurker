@@ -37,7 +37,7 @@ graph TD
 |------|------|------|
 | 入口 | `main.py` | 启动 Bot/Scheduler/Web，信号处理 |
 | 配置 | `config.py` | 环境变量加载，`Config` frozen dataclass |
-| Bot | `bot.py` | Telegram 连接、消息处理、告警检测 |
+| Bot | `bot.py` | Telegram 连接、消息处理、告警检测、视频转存收藏夹 |
 | 数据库 | `database.py` | Schema 定义、CRUD、上下文窗口管理 |
 | 去重 | `dedup.py` | SHA256 + trigram 相似度 + 关键词黑名单 |
 | 摘要 | `summarizer.py` | LLM 调用、消息截断、引用解析 |
@@ -74,7 +74,7 @@ docker compose up --build
 
 ## 数据库 Schema
 
-核心表: `messages`, `summaries`, `context_windows`, `context_messages`, `monitored_groups`, `settings`, `blocked_senders`, `alerts`, `summary_tasks`
+核心表: `messages`, `summaries`, `context_windows`, `context_messages`, `monitored_groups`, `settings`, `blocked_senders`, `alerts`, `summary_tasks`, `archived_videos`
 
 全文索引: `messages_fts`（FTS5 trigram，external content，触发器同步）。原始消息摘要后保留 `summary_retention_days` 天，未摘要消息不自动删除。
 
