@@ -149,6 +149,101 @@ def test_archive_forwards_or_falls_back_to_reupload(env):
     assert asyncio.run(_db.is_video_archived(-100, 45))
 
 
+def test_video_burst_forwards_one_at_a_time(env):
+    _db, bot = env
+    cfg = {"times": [], "times_raw": "", "window_minutes": 10, "max_mb": 2048}
+    active = peak = 0
+
+    async def forward(entity, message):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        return SimpleNamespace(id=999)
+
+    bot._client.forward_messages = forward
+
+    async def burst():
+        await asyncio.gather(*(bot._archive_video(_video(19, 35, msg_id=i), "群100", cfg) for i in range(5)))
+
+    asyncio.run(burst())
+    assert peak == 1
+
+
+def test_poll_recovers_dropped_video_without_duplicating_pushed_ones(env):
+    _db, bot = env
+    bot._running = True
+    bot._video_configs = {-100: {"enabled": True, "times": [], "times_raw": "", "window_minutes": 10, "max_mb": 2048}}
+    history = [SimpleNamespace(id=40, chat_id=-100, media=None)]
+    calls = []
+
+    async def get_messages(gid, limit, min_id=0, reverse=False):
+        calls.append((gid, min_id, reverse))
+        return [m for m in history if m.id > min_id][:limit] if reverse else history[-1:]
+
+    bot._client.get_messages = get_messages
+    cursors = {}
+
+    async def run():
+        await bot._poll_videos(cursors)  # baseline only
+        assert cursors == {-100: 40}
+        pushed, dropped, text = _video(19, 35, msg_id=43), _video(19, 35, msg_id=42), _video(19, 35, msg_id=44)
+        text.media = None
+        bot._schedule_video(pushed, "群100", bot._video_configs[-100])
+        history.extend([dropped, pushed, text])
+        await bot._poll_videos(cursors)
+        await asyncio.gather(*bot._video_tasks)
+
+    asyncio.run(run())
+    assert calls[-1] == (-100, 40, True)
+    assert cursors == {-100: 44}
+    assert sorted(bot._client.forwarded) == [("me", 42), ("me", 43)]
+
+
+def test_poll_cursor_pages_backlog_and_holds_on_error(env):
+    _db, bot = env
+    bot._running = True
+    bot._video_configs = {-100: {"enabled": True, "times": [], "times_raw": "", "window_minutes": 10, "max_mb": 2048}}
+    history = [SimpleNamespace(id=i, chat_id=-100, media=None) for i in range(1, 401)]
+    fail = False
+
+    async def get_messages(gid, limit, min_id=0, reverse=False):
+        if fail:
+            raise ConnectionError("down")
+        return [m for m in history if m.id > min_id][:limit]
+
+    bot._client.get_messages = get_messages
+    cursors = {-100: 0}
+    asyncio.run(bot._poll_videos(cursors))
+    assert cursors == {-100: 300}
+    fail = True
+    asyncio.run(bot._poll_videos(cursors))
+    assert cursors == {-100: 300}
+    fail = False
+    asyncio.run(bot._poll_videos(cursors))
+    assert cursors == {-100: 400}
+
+
+def test_seen_eviction_keeps_in_flight_videos(env, monkeypatch):
+    _db, bot = env
+    bot._running = True
+    monkeypatch.setattr("bot.VIDEO_SEEN_MAX", 1)
+    cfg = {"times": [], "times_raw": "", "window_minutes": 10, "max_mb": 2048}
+
+    async def run():
+        assert bot._schedule_video(_video(19, 35, msg_id=1), "群100", cfg)
+        assert bot._schedule_video(_video(19, 35, msg_id=2), "群100", cfg)
+        assert not bot._schedule_video(_video(19, 35, msg_id=1), "群100", cfg)  # still in flight, not evicted
+        await asyncio.gather(*bot._video_tasks)
+        assert bot._schedule_video(_video(19, 35, msg_id=3), "群100", cfg)
+        assert (-100, 1) not in bot._video_seen
+        await asyncio.gather(*bot._video_tasks)
+
+    asyncio.run(run())
+    assert sorted(bot._client.forwarded) == [("me", 1), ("me", 2), ("me", 3)]
+
+
 def test_archive_skips_blocked_sender(env):
     db, bot = env
     asyncio.run(db.block_sender(7, "ad"))

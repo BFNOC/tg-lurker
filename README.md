@@ -177,6 +177,8 @@ LLM_PROVIDERS=[{"id":"primary","base_url":"https://api.deepseek.com/v1","api_key
 - 只认视频、圆形视频和视频文件，GIF、视频贴纸和链接预览里的视频不存；已拉黑发送者的视频不存
 - 已存过的视频记录在 `archived_videos` 表，重启后补收消息不会重复转发
 - 群开了「禁止保存内容」时转发会被拒，改为下载到数据目录的临时文件夹再上传到收藏夹，上传后删除；这条路径慢，一次只处理一个
+- 转发逐个排队发出，一批视频同时到达时不再并发撞 FLOOD_WAIT 耗尽重试；短的 FLOOD_WAIT 由 Telethon 自动等待
+- 除了实时推送，每 60 秒还会按消息 ID 往后拉一次开了视频存档的群的历史，补上推送漏掉的视频；Telethon 遇到 `PersistentTimestampOutdatedError` 时会丢掉缓冲的群更新，光靠推送会漏。补拉找到的视频日志为 `Video found by poll before push`，启动后每群先记一条 `Video poll baseline`，之前的历史不补
 - 每个视频的结果（已转发、跳过原因、转发失败、下载/上传失败）都写日志，转发日志里的 `age` 是视频发出到转发完成的秒数，群里定时删除视频时可以用它看余量
 - 只能在收到时存，程序离线期间被撤回的视频无法补救
 

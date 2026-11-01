@@ -41,6 +41,10 @@ BIO_WORKER_MAX_INTERVAL = 1200
 BIO_WORKER_EMPTY_SLEEP = 60
 BIO_DAILY_FETCH_LIMIT = 40
 
+VIDEO_POLL_INTERVAL = 60
+VIDEO_POLL_LIMIT = 300  # Telethon pages by 100, so one request per tick unless a backlog builds up
+VIDEO_SEEN_MAX = 5000
+
 
 class Bot:
     """Manages the Telegram userbot connection, message collection, and alert dispatch."""
@@ -70,8 +74,13 @@ class Bot:
         self._bio_fetch_day = ""
         self._video_configs: dict[int, dict] = {}
         self._video_tasks: set[asyncio.Task] = set()
+        # Videos already scheduled by push or poll, insertion-ordered so the oldest is evicted first.
+        self._video_seen: dict[tuple[int, int], asyncio.Task] = {}
+        self._video_poll_task: asyncio.Task | None = None
         # ponytail: one fallback download at a time; parallelize if several protected groups queue up.
         self._video_download_lock = asyncio.Lock()
+        # Concurrent forwards of a video burst all hit FLOOD_WAIT and exhaust Telethon's retries together.
+        self._video_forward_lock = asyncio.Lock()
 
     @property
     def client(self) -> TelegramClient:
@@ -111,6 +120,8 @@ class Bot:
             connection_retries=10,
             retry_delay=5,
             flood_sleep_threshold=60,
+            # Surface the real RPC error instead of "Request was unsuccessful N time(s)".
+            raise_last_call_error=True,
             catch_up=True,
         )
 
@@ -144,6 +155,7 @@ class Bot:
 
         self._ready.set()
         self._bio_worker_task = asyncio.create_task(self._bio_fetch_worker())
+        self._video_poll_task = asyncio.create_task(self._video_poll_worker())
         logger.info("Initialization complete, processing messages")
 
         await self._client.catch_up()
@@ -540,20 +552,99 @@ class Bot:
                 return
             group_name = getattr(chat, "title", None) or str(chat_id)
             video_cfg = self._video_configs.get(chat_id)
-            # _running is rechecked after the awaits above so stop() can't miss a task created mid-shutdown.
-            if self._running and video_cfg and video_cfg["enabled"] and self._is_video(event.message):
-                task = asyncio.create_task(self._archive_video(event.message, group_name, video_cfg))
-                self._video_tasks.add(task)
-                task.add_done_callback(self._video_tasks.discard)
+            if video_cfg and video_cfg["enabled"] and self._is_video(event.message):
+                self._schedule_video(event.message, group_name, video_cfg)
             await self._process_message(event.message, group_name)
 
     @staticmethod
     def _is_video(message) -> bool:
         """True for videos, round videos and video files; GIFs, video stickers and link previews excluded."""
+        # Media is checked first: service messages from history polling carry no media.
+        if not isinstance(getattr(message, "media", None), MessageMediaDocument):
+            return False
         file = message.file
-        if not isinstance(message.media, MessageMediaDocument) or not file or message.gif or message.sticker:
+        if not file or message.gif or message.sticker:
             return False
         return (file.mime_type or "").startswith("video/")
+
+    def _schedule_video(self, message, group_name: str, cfg: dict) -> bool:
+        """Starts one archive task per video, whichever of push or poll sees it first."""
+        key = (message.chat_id, message.id)
+        # _running is checked here, after the callers' awaits, so stop() can't miss a task created mid-shutdown.
+        if not self._running or key in self._video_seen:
+            return False
+        task = asyncio.create_task(self._archive_video(message, group_name, cfg))
+        self._video_seen[key] = task
+        # An in-flight key stays: evicting it would let a rescan pass the DB check and forward twice.
+        while len(self._video_seen) > VIDEO_SEEN_MAX:
+            oldest = next(iter(self._video_seen))
+            if not self._video_seen[oldest].done():
+                break
+            del self._video_seen[oldest]
+        self._video_tasks.add(task)
+        task.add_done_callback(self._video_tasks.discard)
+        return True
+
+    async def _video_poll_worker(self) -> None:
+        """Re-reads recent history of video-archive groups so videos missing from the update stream still get saved.
+
+        Telethon drops buffered channel updates on PersistentTimestampOutdatedError, so pushes alone can lose videos.
+        """
+        cursors: dict[int, int] = {}
+        while self._running:
+            try:
+                await self._poll_videos(cursors)
+            except FloodWaitError as e:
+                # Waits up to flood_sleep_threshold are slept inside Telethon; only longer ones land here.
+                logger.warning(f"Video poll FloodWait {e.seconds}s, pausing poll")
+                await asyncio.sleep(max(e.seconds, VIDEO_POLL_INTERVAL))
+                continue
+            except Exception as e:
+                logger.exception(f"Video poll crashed: {type(e).__name__}: {e}")
+            await asyncio.sleep(VIDEO_POLL_INTERVAL)
+
+    async def _poll_videos(self, cursors: dict[int, int]) -> None:
+        """Schedules videos newer than each group's poll cursor; only the poller advances its cursors.
+
+        Pushed messages never move a cursor, so a delivered message can't hide a dropped video before it.
+        """
+        names = {g["group_id"]: g["group_name"] for g in await self._db.get_active_groups()}
+        enabled = {gid for gid, c in self._video_configs.items() if c["enabled"] and gid in names}
+        for gid in set(cursors) - enabled:
+            del cursors[gid]
+        for gid in enabled:
+            tag = f"group={names[gid]!r}({gid})"
+            try:
+                if gid not in cursors:
+                    latest = await self._client.get_messages(gid, limit=1)
+                    if latest:
+                        cursors[gid] = latest[0].id
+                        logger.info(f"Video poll baseline {tag} msg={cursors[gid]}")
+                    else:
+                        logger.warning(f"Video poll baseline {tag}: history empty, retrying next tick")
+                    continue
+                messages = await self._client.get_messages(
+                    gid, min_id=cursors[gid], limit=VIDEO_POLL_LIMIT, reverse=True
+                )
+            except FloodWaitError:
+                raise
+            except Exception as e:
+                logger.warning(f"Video poll failed {tag} cursor={cursors.get(gid)}: {type(e).__name__}: {e}")
+                continue
+            if not messages:
+                continue
+            cursors[gid] = messages[-1].id
+            if len(messages) >= VIDEO_POLL_LIMIT:
+                logger.info(f"Video poll backlog {tag}: {len(messages)} messages, cursor now {cursors[gid]}")
+            cfg = self._video_configs.get(gid)
+            if not cfg or not cfg["enabled"]:
+                continue
+            for message in messages:
+                if self._is_video(message) and self._schedule_video(message, names[gid], cfg):
+                    logger.info(
+                        f"Video found by poll before push {tag} msg={message.id} "
+                        f"age={self._message_age(message):.1f}s"
+                    )
 
     def _video_skip_reason(self, message, cfg: dict) -> str | None:
         """Returns why a video should not be archived, or None to archive it."""
@@ -585,7 +676,14 @@ class Bot:
                 logger.info(f"Video skipped {tag}: {skip}")
                 return
             try:
-                result = await self._client.forward_messages("me", message)
+                async with self._video_forward_lock:
+                    try:
+                        result = await self._client.forward_messages("me", message)
+                    except FloodWaitError as e:
+                        # Above flood_sleep_threshold Telethon fails every queued forward instantly; wait once here.
+                        logger.warning(f"Video forward FloodWait {e.seconds}s {tag}, waiting then retrying once")
+                        await asyncio.sleep(e.seconds)
+                        result = await self._client.forward_messages("me", message)
             except ChatForwardsRestrictedError:
                 logger.info(f"Video forward restricted {tag}, falling back to download and re-upload")
                 if await self._reupload_video(message, group_name, tag):
@@ -726,6 +824,11 @@ class Bot:
             with suppress(asyncio.CancelledError):
                 await self._bio_worker_task
             self._bio_worker_task = None
+        if self._video_poll_task:
+            self._video_poll_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._video_poll_task
+            self._video_poll_task = None
         for task in list(self._video_tasks):
             task.cancel()
         await asyncio.gather(*self._video_tasks, return_exceptions=True)
