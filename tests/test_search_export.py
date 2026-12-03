@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from contextlib import contextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -129,21 +130,45 @@ def test_messages_ordered_by_time_across_groups_and_focus_page_matches(tmp_path)
         assert asyncio.run(db.get_message_page("2026-07-01", None, 12345, 2)) == 1
 
 
-def test_messages_page_polls_only_on_todays_first_page(tmp_path):
+def test_messages_feed_auto_refreshes_only_on_todays_first_page(tmp_path):
     with _client(tmp_path) as (client, db):
         today = datetime.now(ZoneInfo(client.app.state.config.tz)).strftime("%Y-%m-%d")
         asyncio.run(db.insert_message(-200, "闲聊群", 7, 13, "王五", "今天的消息", 1_800_000_007, today))
         _login(client)
-        gate = "[document.visibilityState === 'visible' && window.scrollY < 200]"
-        for url, group in [("/messages", ""), (f"/messages?date={today}&group_id=-200", "-200")]:
+
+        def tags(url):
             text = client.get(url).text
-            assert f'hx-get="/messages?date={today}&group_id={group}"' in text, url
-            for mechanism in [f'hx-trigger="every 30s {gate}', f"visibilitychange{gate} from:document",
-                              'hx-select="#msg-feed"', 'hx-swap="outerHTML"', 'hx-disinherit="*"',
-                              "endsWith('/login')", "hx-preserve"]:
-                assert mechanism in text, (url, mechanism)
-        for url in ["/messages?date=2026-06-19", "/messages?page=2", "/messages?msg=7", "/messages?tab=blocked"]:
-            assert "hx-trigger" not in client.get(url).text, url
+            feed = re.search(r'<div id="msg-feed"[^>]*>', text).group(0)
+            button = re.search(r'<button type="button" id="feed-refresh"[^>]*>', text).group(0)
+            return text, feed, button
+
+        feed_attrs = ['hx-trigger="feed-refresh"', 'hx-select="#msg-feed"', 'hx-swap="outerHTML"',
+                      'hx-disinherit="*"', "hx-request='{\"timeout\": 15000}'", "endsWith('/login')"]
+        # Every refresh URL pins the view's date, so a refresh after midnight stays on the date shown.
+        cases = [
+            # Auto: today's first page, including an empty one (the button must still be there).
+            ("/messages", "1", f"date={today}"),
+            (f"/messages?date={today}&group_id=-200", "1", f"date={today}&amp;group_id=-200"),
+            ("/messages?group_id=-999", "1", f"group_id=-999&amp;date={today}"),
+            # Manual only: the button refreshes the same view it is on.
+            ("/messages?date=2026-06-19", "0", "date=2026-06-19"),
+            ("/messages?page=2", "0", f"page=2&amp;date={today}"),
+            ("/messages?msg=7", "0", f"msg=7&amp;date={today}"),
+            ("/messages?date=2026-06-19&group_id=-200&msg=3", "0", "date=2026-06-19&amp;group_id=-200&amp;msg=3"),
+        ]
+        for url, auto, query in cases:
+            text, feed, button = tags(url)
+            assert f'data-auto="{auto}"' in feed and f'hx-get="/messages?{query}"' in feed, (url, feed)
+            for attr in feed_attrs:
+                assert attr in feed, (url, attr)
+            assert "hx-preserve" in button and f'data-state="{"auto" if auto == "1" else "manual"}"' in button, button
+            assert "htmx.trigger(f, 'feed-refresh')" in text, url
+        text, _, _ = tags("/messages")
+        assert re.search(r'<span id="block--200-7" hx-preserve>', text) and '<span id="bio--200-7" hx-preserve>' in text
+        text, feed, _ = tags("/messages?group_id=-999")
+        assert 'data-total="0"' in feed and re.search(r'font-weight:700;">\s*共 0 条\s*</span>', text)
+        assert 'data-total="1"' in tags(f"/messages?date={today}&group_id=-200")[1]
+        assert '<div id="msg-feed"' not in client.get("/messages?tab=blocked").text
 
 
 def test_export_markdown_json_filters_and_empty(tmp_path):

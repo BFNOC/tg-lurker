@@ -96,22 +96,39 @@
         <div class="form-hint">按当前群组筛选导出；单次最多 100000 条。</div>
     </details>
 
-    {# Polls only while visible and at the top of the page (scrollY < 200), so rows don't shift under a reader,
-       and right away when the tab comes back. hx-disinherit keeps the row forms from inheriting hx-select, which
-       would blank their status replies. A response that landed on the login page means the session expired;
-       row-form replies bubble here too, so an expired 拉黑/Bio click also goes to /login. #}
-    <div id="msg-feed"{% if auto_refresh %}
-         hx-get="/messages?date={{ selected_date }}&group_id={{ selected_group }}"
-         hx-trigger="every 30s [document.visibilityState === 'visible' && window.scrollY < 200],
-                     visibilitychange[document.visibilityState === 'visible' && window.scrollY < 200] from:document"
-         hx-select="#msg-feed" hx-swap="outerHTML" hx-disinherit="*"
-         hx-on::before-swap="if (event.detail.xhr.responseURL.endsWith('/login')) { event.detail.shouldSwap = false; location.href = '/login' }"{% endif %}>
-    {% if total > 0 %}
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;padding:8px 0;border-bottom:1px solid var(--border);">
+    {# The feed reloads itself on "feed-refresh", fired by the button script below: on a countdown when data-auto
+       is 1 (today's first page), otherwise only on click. refresh_url pins the date, so an open tab stops
+       counting down after midnight. The 15s timeout lets a hung request reach the error/retry path.
+       hx-disinherit keeps the row forms from inheriting hx-select, which would blank their status replies. A
+       response that landed on the login page means the session expired; row-form replies bubble here too, so an
+       expired 拉黑/Bio click also goes to /login. #}
+    <div id="msg-feed" data-auto="{{ 1 if auto_refresh else 0 }}" data-total="{{ total }}" hx-get="{{ refresh_url }}"
+         hx-trigger="feed-refresh" hx-select="#msg-feed" hx-swap="outerHTML" hx-disinherit="*"
+         hx-request='{"timeout": 15000}'
+         hx-on::before-swap="if (event.detail.xhr.responseURL.endsWith('/login')) { event.detail.shouldSwap = false; location.href = '/login' }">
+    <div class="feed-bar">
         <span style="font-size:12px;color:var(--text-muted);font-weight:700;">
-            第 {{ page }}/{{ total_pages }} 页 · 共 {{ total }} 条
+            {% if total > 0 %}第 {{ page }}/{{ total_pages }} 页 · {% endif %}共 {{ total }} 条
         </span>
-        <div style="display:flex;gap:6px;">
+        <div style="display:flex;gap:6px;align-items:center;white-space:nowrap;">
+            {# hx-preserve keeps this node (and its countdown script state) across feed swaps. #}
+            <button type="button" id="feed-refresh" class="feed-refresh" data-state="{{ 'auto' if auto_refresh else 'manual' }}"
+                    hx-preserve aria-label="立即刷新" title="立即刷新">
+                <span class="fr-ring">
+                    <svg class="fr-svg" viewBox="0 0 36 36" aria-hidden="true">
+                        <circle class="fr-track" cx="18" cy="18" r="15"/>
+                        <circle class="fr-progress" cx="18" cy="18" r="15" pathLength="100"/>
+                    </svg>
+                    <svg class="fr-icon fr-icon-refresh" aria-hidden="true"><use href="#icon-refresh"></use></svg>
+                    <svg class="fr-icon fr-icon-pause" viewBox="0 0 24 24" aria-hidden="true">
+                        <rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor"/>
+                        <rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor"/>
+                    </svg>
+                    <svg class="fr-icon fr-icon-alert" aria-hidden="true"><use href="#icon-alert"></use></svg>
+                    <span class="fr-badge" hidden></span>
+                </span>
+                <span class="fr-label"><span class="fr-text">{{ '30s' if auto_refresh else '刷新' }}</span><span class="fr-hint"></span></span>
+            </button>
             {% if page > 1 %}
             <a href="/messages?date={{ selected_date }}&group_id={{ selected_group }}&page={{ page - 1 }}" class="btn btn-sm btn-ghost">上一页</a>
             {% endif %}
@@ -121,6 +138,7 @@
         </div>
     </div>
 
+    {% if total > 0 %}
     <div class="msg-list">
         {% for m in messages %}
         <div class="msg-row{% if focus_msg == m.message_id %} msg-focus{% endif %}" id="m-{{ m.group_id }}-{{ m.message_id }}">
@@ -313,5 +331,219 @@
         background: color-mix(in srgb, var(--accent) 14%, transparent);
         box-shadow: inset 3px 0 0 var(--accent);
     }
+
+    .feed-bar {
+        display: flex; justify-content: space-between; align-items: center; gap: 8px;
+        margin-bottom: 12px; padding: 8px 0; border-bottom: 1px solid var(--border);
+    }
+
+    /* Refresh button: ring drains over the countdown, icon spins while loading, "+N" pops on new rows. */
+    .feed-refresh {
+        --fr-color: var(--accent);
+        display: inline-flex; align-items: center; gap: 8px;
+        padding: 3px 12px 3px 3px;
+        border: 1px solid var(--border); border-radius: 999px;
+        background: var(--bg-raised); color: var(--text-secondary);
+        font: inherit; font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums;
+        cursor: pointer;
+        transition: border-color .2s, color .2s, box-shadow .2s, transform .15s;
+    }
+    .feed-refresh:hover {
+        border-color: var(--fr-color); color: var(--fr-color);
+        box-shadow: 0 0 0 4px color-mix(in srgb, var(--fr-color) 15%, transparent);
+    }
+    .feed-refresh:focus-visible { outline: 2px solid var(--fr-color); outline-offset: 2px; }
+    .feed-refresh:active { transform: scale(.95); }
+    .feed-refresh[data-state="paused"], .feed-refresh[data-state="manual"] { --fr-color: var(--text-muted); }
+    /* Muted states light up in the accent on hover/focus, label kept at full contrast. */
+    .feed-refresh[data-state="paused"]:is(:hover, :focus-visible),
+    .feed-refresh[data-state="manual"]:is(:hover, :focus-visible) { --fr-color: var(--accent); color: var(--text-secondary); }
+    .feed-refresh[data-state="error"] { --fr-color: var(--danger); color: var(--danger); border-color: var(--danger); }
+    .fr-ring { position: relative; width: 26px; height: 26px; display: inline-grid; place-items: center; }
+    .fr-svg { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); }
+    .fr-track { fill: none; stroke: var(--border); stroke-width: 3; }
+    .fr-progress {
+        fill: none; stroke: var(--fr-color); stroke-width: 3; stroke-linecap: round;
+        stroke-dasharray: 100; stroke-dashoffset: 0;
+        transition: stroke-dashoffset 1s linear, stroke .3s;
+    }
+    .feed-refresh[data-state="manual"] .fr-progress { opacity: 0; }
+    .fr-icon { width: 13px; height: 13px; color: var(--fr-color); transition: color .3s; }
+    /* One glyph per state, as in the chosen mockup: ⟳ normally, ⏸ paused, ⚠ failed. */
+    .fr-icon-pause, .fr-icon-alert,
+    .feed-refresh[data-state="paused"] .fr-icon-refresh,
+    .feed-refresh[data-state="error"] .fr-icon-refresh { display: none; }
+    .feed-refresh[data-state="paused"] .fr-icon-pause,
+    .feed-refresh[data-state="error"] .fr-icon-alert { display: block; }
+    .feed-refresh[data-state="loading"] .fr-icon { animation: spin .7s linear infinite; }
+    .feed-refresh[data-state="loading"] .fr-progress { animation: fr-breathe .9s ease-in-out infinite alternate; }
+    .fr-label { white-space: nowrap; }
+    /* Narrow screens: page count on its own line, button + pager on the next, status cut to one short word,
+       so the bar's height doesn't change with the state and shift the list. */
+    @media (max-width: 520px) {
+        .fr-hint { display: none; }
+        .feed-bar { flex-wrap: wrap; }
+        .feed-bar > span:first-child { flex-basis: 100%; }
+    }
+    .fr-badge {
+        position: absolute; top: -9px; right: -14px;
+        padding: 1px 6px; border-radius: 999px;
+        background: color-mix(in srgb, var(--success) 65%, black); color: #fff;
+        font-size: 10px; line-height: 1.5;
+        pointer-events: none;
+    }
+    .fr-badge.pop { animation: fr-pop 2.6s ease forwards; }
+    .feed-refresh.got-new { animation: fr-glow 1.2s ease-out; }
+    @keyframes fr-breathe { from { opacity: 1; } to { opacity: .35; } }
+    @keyframes fr-pop {
+        0% { transform: scale(0); opacity: 0; }
+        10% { transform: scale(1.3); opacity: 1; }
+        18% { transform: scale(1); }
+        80% { transform: translateY(0); opacity: 1; }
+        100% { transform: translateY(-6px); opacity: 0; }
+    }
+    @keyframes fr-glow {
+        from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 55%, transparent); }
+        to { box-shadow: 0 0 0 12px transparent; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+        .feed-refresh, .feed-refresh * { animation: none !important; transition: none !important; }
+    }
 </style>
+
+<script>
+// Drives #feed-refresh. The countdown, not an htmx timer, fires each auto refresh, so the ring and the
+// request stay in step. It counts only while the page is visible and at the top (scrollY < 200), so rows
+// don't shift under a reader, and refreshes at once when the tab comes back.
+(function () {
+    const PERIOD = 30;
+    const btn = document.getElementById('feed-refresh');
+    if (!btn) return;
+    const text = btn.querySelector('.fr-text');
+    const hint = btn.querySelector('.fr-hint');
+    const ring = btn.querySelector('.fr-progress');
+    const badge = btn.querySelector('.fr-badge');
+    // Accessible name per state, set only when the state changes, so screen readers don't hear every second.
+    const NAMES = {
+        auto: '立即刷新，自动刷新倒计时中', loading: '正在刷新', paused: '立即刷新，自动刷新已暂停',
+        error: '刷新失败，点击重试', manual: '立即刷新',
+    };
+    let left = PERIOD, loading = false, failed = false, badResponse = false, totalBefore = null, hadFocus = false;
+    let ticker = null, wasCounting = false, shown = '', lastState = null, badgeTimer = null;
+
+    const feed = () => document.getElementById('msg-feed');
+    // Read from the feed, which is replaced on every swap: after midnight the new feed says 0 and counting stops.
+    const isAuto = () => feed()?.dataset.auto === '1';
+    const canCount = () => document.visibilityState === 'visible' && window.scrollY < 200;
+    const counting = () => isAuto() && !loading && canCount();
+    const isFeedRequest = (evt) => (evt.detail.pathInfo?.requestPath || '').startsWith('/messages?');
+
+    function tick() {
+        if (counting() && --left <= 0) refresh(); else render();
+    }
+
+    function render() {
+        const auto = isAuto(), paused = auto && !canCount(), now = counting();
+        // Each count starts a fresh 1s ticker, so no displayed second is cut short.
+        if (now && !wasCounting) { clearInterval(ticker); ticker = setInterval(tick, 1000); }
+        wasCounting = now;
+        let state, main, extra = '';
+        if (loading) [state, main] = ['loading', '刷新中…'];
+        else if (failed) {
+            [state, main] = ['error', '刷新失败'];
+            extra = !auto ? ' · 重试' : paused ? ' · 已暂停' : ` · ${left}s 后重试`;
+        } else if (!auto) [state, main] = ['manual', '刷新'];
+        else if (paused) [state, main, extra] = ['paused', '已暂停', ' · 回到顶部继续'];
+        else [state, main] = ['auto', `${left}s`];
+        // On auto pages the 1s ring transition aims at the next tick, so it drains in step and is empty
+        // exactly when the request fires; pausing holds that position instead of stepping back.
+        // Full while loading (refills as the icon spins).
+        const offset = loading ? 0 : 100 * (PERIOD - left + (auto ? 1 : 0)) / PERIOD;
+        const key = `${state}|${main}|${extra}|${offset}`;
+        if (key === shown) return;  // scroll events and idle ticks write nothing
+        shown = key;
+        if (state !== lastState) {
+            lastState = state;
+            btn.dataset.state = state;
+            btn.setAttribute('aria-label', NAMES[state]);
+            btn.title = NAMES[state];
+            btn.setAttribute('aria-busy', String(loading));
+        }
+        text.textContent = main;
+        hint.textContent = extra;
+        ring.style.strokeDashoffset = String(offset);
+    }
+
+    function clearBadge() {
+        clearTimeout(badgeTimer);
+        badge.hidden = true;
+        badge.classList.remove('pop');
+        btn.classList.remove('got-new');
+    }
+
+    function refresh() {
+        const f = feed();
+        if (loading || !f) return;
+        clearBadge();
+        totalBefore = Number(f.dataset.total);
+        hadFocus = document.activeElement === btn;
+        // A just-swapped feed only gets its trigger listener at settle (~20ms later); process it now so the
+        // event isn't lost. loading is set only if htmx really sent the request; otherwise (lost event, htmx
+        // failed to load from unpkg) it is a failure with a fresh retry countdown, never a stuck 刷新中.
+        try {
+            htmx.process(f);
+            htmx.trigger(f, 'feed-refresh');
+            loading = f.classList.contains('htmx-request');
+        } catch (e) {
+            console.error('feed refresh not sent', e);
+        }
+        if (!loading) { failed = true; left = PERIOD; }
+        render();
+    }
+
+    function showNew(n) {
+        badge.textContent = n > 99 ? '+99+' : `+${n}`;
+        badge.hidden = false;
+        void btn.offsetWidth;  // restart the CSS animations
+        badge.classList.add('pop');
+        btn.classList.add('got-new');
+        badgeTimer = setTimeout(clearBadge, 2600);
+    }
+
+    btn.addEventListener('click', refresh);
+    window.addEventListener('scroll', render, { passive: true });
+    document.addEventListener('visibilitychange', () => {
+        if (isAuto() && canCount()) refresh(); else render();
+    });
+    // A 200 page without the feed (proxy login, captive portal) would swap the list and this button away.
+    document.addEventListener('htmx:beforeSwap', (evt) => {
+        if (!isFeedRequest(evt) || evt.detail.xhr.responseText.includes('id="msg-feed"')) return;
+        evt.detail.shouldSwap = false;
+        badResponse = true;
+    });
+    document.addEventListener('htmx:afterSwap', (evt) => {
+        if (!isFeedRequest(evt)) return;
+        // Browsers without Element.moveBefore re-insert the preserved button, which drops keyboard focus to
+        // <body>; restore it only then, not if the user moved on during the request.
+        if (hadFocus && (!document.activeElement || document.activeElement === document.body)) {
+            btn.focus({ preventScroll: true });
+        }
+        // New messages = growth of the day's total; only on auto pages (today's first page).
+        const added = Number(feed().dataset.total) - totalBefore;
+        if (added > 0 && isAuto()) showNew(added);
+    });
+    // Also fires on network errors, aborts and the 15s timeout (detail.successful is then falsy).
+    document.addEventListener('htmx:afterRequest', (evt) => {
+        if (!isFeedRequest(evt)) return;
+        loading = false;
+        failed = !evt.detail.successful || badResponse;
+        badResponse = false;
+        hadFocus = false;
+        left = PERIOD;
+        render();
+    });
+    ticker = setInterval(tick, 1000);
+    render();
+})();
+</script>
 {% endblock %}

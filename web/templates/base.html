@@ -891,12 +891,12 @@
         document.addEventListener('htmx:afterOnLoad', (evt) => initPasswordToggles(evt.detail.target));
 
         // HTMX Hooks
-        // Background polls (the messages feed) toast once per failure streak, not on every tick of an outage.
+        // Messages-feed refreshes toast once per failure streak, not on every tick of an outage.
         // Matched by path: after a successful outerHTML swap, detail.elt no longer carries the feed's id.
         let pollFailing = false;
         document.addEventListener('htmx:afterRequest', function(evt) {
             if ((evt.detail.pathInfo?.requestPath || '').startsWith('/messages?')) {
-                if (!evt.detail.successful && !pollFailing) showToast('消息自动刷新失败，恢复后会继续刷新', 'error');
+                if (!evt.detail.successful && !pollFailing) showToast('消息列表刷新失败', 'error');
                 pollFailing = !evt.detail.successful;
                 return;
             }

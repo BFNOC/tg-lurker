@@ -6,6 +6,7 @@ import logging
 import re
 import zipfile
 from datetime import datetime
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger
@@ -784,6 +785,9 @@ async def messages_page(request: Request):
         "focus_msg": focus_msg,
         # Only today's first page gets new messages; polling elsewhere would just shift what the user is reading.
         "auto_refresh": tab == "messages" and page == 1 and focus_msg is None and date == today,
+        # The current view with its date pinned, so a refresh after midnight doesn't jump to a new day while
+        # the date selector outside the feed still shows the old one.
+        "refresh_url": "/messages?" + urlencode({**request.query_params, "date": date}),
     })
 
 
