@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import contextmanager
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 
@@ -125,6 +127,23 @@ def test_messages_ordered_by_time_across_groups_and_focus_page_matches(tmp_path)
             for i, r in enumerate(rows):
                 assert asyncio.run(db.get_message_page("2026-07-01", gid, r["message_id"], 1)) == i + 1
         assert asyncio.run(db.get_message_page("2026-07-01", None, 12345, 2)) == 1
+
+
+def test_messages_page_polls_only_on_todays_first_page(tmp_path):
+    with _client(tmp_path) as (client, db):
+        today = datetime.now(ZoneInfo(client.app.state.config.tz)).strftime("%Y-%m-%d")
+        asyncio.run(db.insert_message(-200, "闲聊群", 7, 13, "王五", "今天的消息", 1_800_000_007, today))
+        _login(client)
+        gate = "[document.visibilityState === 'visible' && window.scrollY < 200]"
+        for url, group in [("/messages", ""), (f"/messages?date={today}&group_id=-200", "-200")]:
+            text = client.get(url).text
+            assert f'hx-get="/messages?date={today}&group_id={group}"' in text, url
+            for mechanism in [f'hx-trigger="every 30s {gate}', f"visibilitychange{gate} from:document",
+                              'hx-select="#msg-feed"', 'hx-swap="outerHTML"', 'hx-disinherit="*"',
+                              "endsWith('/login')", "hx-preserve"]:
+                assert mechanism in text, (url, mechanism)
+        for url in ["/messages?date=2026-06-19", "/messages?page=2", "/messages?msg=7", "/messages?tab=blocked"]:
+            assert "hx-trigger" not in client.get(url).text, url
 
 
 def test_export_markdown_json_filters_and_empty(tmp_path):

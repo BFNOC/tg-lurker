@@ -43,7 +43,7 @@ web/
 | POST | `/groups/sync` | 同步 Telegram 群组 |
 | POST | `/groups/{id}/toggle` | 启用/禁用群组 |
 | GET | `/summaries` | 摘要列表 |
-| GET | `/messages` | 消息浏览 |
+| GET | `/messages` | 消息浏览（按时间倒序；当天第 1 页、未用 `msg=` 定位、页面可见且在顶部时，每 30 秒和切回标签页时刷新 `#msg-feed`） |
 | GET | `/ad-bios` | 广告 Bio 采集页 |
 | GET | `/urls` | 摘要和广告 Bio URL 链接库 |
 | POST | `/messages/block-sender` | 拉黑发送者 |

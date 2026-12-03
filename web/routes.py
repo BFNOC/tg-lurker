@@ -746,7 +746,8 @@ async def messages_page(request: Request):
     config = request.app.state.config
     tz = ZoneInfo(config.tz)
 
-    date = request.query_params.get("date", datetime.now(tz).strftime("%Y-%m-%d"))
+    today = datetime.now(tz).strftime("%Y-%m-%d")
+    date = request.query_params.get("date", today)
     group_id = request.query_params.get("group_id", "")
     page = int(request.query_params.get("page", "1"))
     tab = request.query_params.get("tab", "messages")
@@ -781,6 +782,8 @@ async def messages_page(request: Request):
         "blocked": blocked,
         "tab": tab,
         "focus_msg": focus_msg,
+        # Only today's first page gets new messages; polling elsewhere would just shift what the user is reading.
+        "auto_refresh": tab == "messages" and page == 1 and focus_msg is None and date == today,
     })
 
 
