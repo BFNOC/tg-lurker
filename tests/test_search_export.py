@@ -102,6 +102,31 @@ def test_messages_page_jumps_to_focused_message(tmp_path):
         assert "2026-06-18" in response.text
 
 
+def test_messages_ordered_by_time_across_groups_and_focus_page_matches(tmp_path):
+    with _client(tmp_path) as (_client_, db):
+        # Group -300 has high message IDs but older messages; group -400's low-ID message is the newest.
+        for mid, ts in [(900001, 100), (900002, 200), (900003, 300)]:
+            asyncio.run(db.insert_message(-300, "大群", mid, 1, "甲", f"旧{mid}", 1_800_000_000 + ts, "2026-07-01"))
+        asyncio.run(db.insert_message(-400, "小群", 5, 2, "乙", "最新", 1_800_000_000 + 400, "2026-07-01"))
+        asyncio.run(db.insert_message(-400, "小群", 6, 2, "乙", "同秒", 1_800_000_000 + 300, "2026-07-01"))
+        # Same second and same message ID in another group: only the row id breaks the tie (later insert first).
+        asyncio.run(db.insert_message(-500, "丙群", 6, 3, "丙", "同秒同号", 1_800_000_000 + 300, "2026-07-01"))
+        rows = asyncio.run(db.get_messages_by_date("2026-07-01"))
+        assert [(r["group_id"], r["message_id"]) for r in rows] == [
+            (-400, 5), (-300, 900003), (-500, 6), (-400, 6), (-300, 900002), (-300, 900001)
+        ]
+        for i, r in enumerate(rows):
+            if r["message_id"] != 6:
+                assert asyncio.run(db.get_message_page("2026-07-01", None, r["message_id"], 2)) == i // 2 + 1
+        # The shared ID resolves to the newest row (index 2, page 1 of 3-per-page); the older one would be page 2.
+        assert asyncio.run(db.get_message_page("2026-07-01", None, 6, 3)) == 1
+        for gid in [-300, -400, -500]:
+            rows = asyncio.run(db.get_messages_by_date("2026-07-01", gid))
+            for i, r in enumerate(rows):
+                assert asyncio.run(db.get_message_page("2026-07-01", gid, r["message_id"], 1)) == i + 1
+        assert asyncio.run(db.get_message_page("2026-07-01", None, 12345, 2)) == 1
+
+
 def test_export_markdown_json_filters_and_empty(tmp_path):
     with _client(tmp_path) as (client, _db):
         assert client.get("/messages/export", follow_redirects=False).status_code == 303

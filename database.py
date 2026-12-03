@@ -840,7 +840,7 @@ class Database:
         self, biz_date: str, group_id: int | None = None,
         limit: int = 0, offset: int = 0,
     ) -> list[dict]:
-        """Fetches messages for a business date, optionally filtered by group, ordered by message_id DESC."""
+        """Fetches messages for a business date, optionally filtered by group, newest first."""
         params: list = []
         sql = """SELECT group_id, group_name, message_id, sender_id, sender_name, text, timestamp
                  FROM messages WHERE biz_date = ?"""
@@ -850,7 +850,9 @@ class Database:
             sql += " AND group_id = ?"
             params.append(group_id)
 
-        sql += " ORDER BY message_id DESC"
+        # Message IDs are per group, so mixing groups by ID alone buries a new message from a low-ID group.
+        # get_message_page counts with the same ordering.
+        sql += " ORDER BY timestamp DESC, message_id DESC, id DESC"
 
         if limit > 0:
             sql += " LIMIT ? OFFSET ?"
@@ -1004,13 +1006,25 @@ class Database:
     async def get_message_page(
         self, biz_date: str, group_id: int | None, message_id: int, per_page: int
     ) -> int:
-        """Returns the 1-based page of a message in get_messages_by_date ordering."""
-        sql = "SELECT COUNT(*) FROM messages WHERE biz_date = ? AND message_id > ?"
-        params: list = [biz_date, message_id]
-        if group_id is not None:
-            sql += " AND group_id = ?"
-            params.append(group_id)
-        cursor = await self.conn.execute(sql, params)
+        """Returns the 1-based page of a message in get_messages_by_date ordering; page 1 if it isn't there.
+
+        Without group_id, a message_id shared by several groups resolves to the newest; UI links always pass group_id.
+        """
+        scope = " AND group_id = ?" if group_id is not None else ""
+        scope_params = [group_id] if group_id is not None else []
+        cursor = await self.conn.execute(
+            f"""SELECT timestamp, message_id, id FROM messages WHERE biz_date = ? AND message_id = ?{scope}
+                ORDER BY timestamp DESC, message_id DESC, id DESC LIMIT 1""",
+            [biz_date, message_id, *scope_params],
+        )
+        focus = await cursor.fetchone()
+        if focus is None:
+            return 1
+        cursor = await self.conn.execute(
+            f"""SELECT COUNT(*) FROM messages
+                WHERE biz_date = ?{scope} AND (timestamp, message_id, id) > (?, ?, ?)""",
+            [biz_date, *scope_params, *focus],
+        )
         return (await cursor.fetchone())[0] // per_page + 1
 
     async def get_message_count_by_date(self, biz_date: str, group_id: int | None = None) -> int:
