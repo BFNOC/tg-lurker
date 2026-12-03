@@ -5,6 +5,7 @@ import logging
 import mimetypes
 import os
 import random
+import re
 import tempfile
 import time
 from contextlib import suppress
@@ -13,9 +14,32 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from telethon import TelegramClient, events
-from telethon.errors import ChatForwardsRestrictedError, FloodWaitError
+from telethon.errors import (
+    AuthKeyError,
+    AuthKeyNotFound,
+    ChatForwardsRestrictedError,
+    FloodError,
+    FloodWaitError,
+    PeerFloodError,
+    ServerError,
+    TimedOutError,
+    UnauthorizedError,
+)
 from telethon.tl import functions
-from telethon.tl.types import Channel, Chat, InputPeerUser, InputUser, MessageMediaDocument, User
+from telethon.tl.types import (
+    Channel,
+    ChannelParticipantAdmin,
+    ChannelParticipantCreator,
+    ChannelParticipantsAdmins,
+    Chat,
+    ChatParticipantAdmin,
+    ChatParticipantCreator,
+    ChatParticipants,
+    InputPeerUser,
+    InputUser,
+    MessageMediaDocument,
+    User,
+)
 
 from config import Config
 from database import Database
@@ -44,6 +68,52 @@ BIO_DAILY_FETCH_LIMIT = 40
 VIDEO_POLL_INTERVAL = 60
 VIDEO_POLL_LIMIT = 300  # Telethon pages by 100, so one request per tick unless a backlog builds up
 VIDEO_SEEN_MAX = 5000
+
+# 换号后找回群：每个群每 7 天抓一次群简介、绑定频道、管理员，默认关
+REJOIN_ENABLED_SETTING = "rejoin_info_enabled"
+REJOIN_INTERVAL = 7 * 86400  # 出错的群也等一周：持续被拒的请求不值得天天重发；断网/掉授权不记到群上，下个小时就重试
+REJOIN_CHECK_INTERVAL = 3600
+REJOIN_RESYNC_AGE = 86400  # 有到期的群时，群列表超过一天没同步就先同步一次（1～3 个请求）
+REJOIN_REQUEST_GAP = (30, 60)  # 每次请求前随机等待秒数
+REJOIN_FLOOD_RETRIES = 3
+
+# ASCII-only boundaries: "about.me/x", "a@t.me/x" and an over-long @handle are not Telegram links, but
+# "联系@owner" / "群t.me/x" are. Also name.t.me and www.t.me; a query keeps its UTF-8 text up to whitespace or CJK
+# punctuation; trailing ASCII punctuation is trimmed later.
+_TG_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_.@/-])(?:"
+    r"(?:https?://)?(?:www\.)?(?:t|telegram)\.me/([A-Za-z0-9_+/=&%.:-]+(?:\?[^\s，。、；：！？（）()【】「」『』《》<>\"']*)?)"
+    r"|(?:https?://)?([A-Za-z0-9_]{4,32})\.t\.me\b"
+    r"|@([A-Za-z][A-Za-z0-9_]{3,31})(?![A-Za-z0-9_]))",
+    re.I,
+)
+
+
+def public_username(entity) -> str | None:
+    """Current public username of a user/group/channel; multi-username chats may only fill `usernames`."""
+    name = getattr(entity, "username", None)
+    if not name:
+        name = next((u.username for u in getattr(entity, "usernames", None) or [] if u.active), None)
+    return name or None
+
+
+def extract_tg_links(text: str) -> list[str]:
+    """t.me links and @mentions in free text as https://t.me/..., in order of appearance, deduplicated."""
+    targets = (path.rstrip(".:?&=") or sub or mention for path, sub, mention in _TG_REF_RE.findall(text or ""))
+    return list(dict.fromkeys(f"https://t.me/{t}" for t in targets if t))
+
+
+_ADMIN_PARTICIPANTS = (ChatParticipantAdmin, ChatParticipantCreator, ChannelParticipantAdmin, ChannelParticipantCreator)
+
+
+# Not the group's fault: network/transport, Telegram-side errors after Telethon's own retries, a revoked or
+# duplicated session, or an account-level spam limit. These end the pass without marking anyone checked.
+_ACCOUNT_WIDE_ERRORS = (OSError, ServerError, TimedOutError, AuthKeyError, AuthKeyNotFound, UnauthorizedError,
+                        PeerFloodError)
+
+
+class _RejoinStop(Exception):
+    """Ends the current rejoin-info pass unsaved: switched off, rate-limited, or an account-wide failure."""
 
 
 class Bot:
@@ -81,6 +151,10 @@ class Bot:
         self._video_download_lock = asyncio.Lock()
         # Concurrent forwards of a video burst all hit FLOOD_WAIT and exhaust Telethon's retries together.
         self._video_forward_lock = asyncio.Lock()
+        self._rejoin_task: asyncio.Task | None = None
+        self._sync_peers: dict[int, tuple] = {}  # marked id -> (input peer, kind) from the last completed sync
+        self._last_sync_at = 0
+        self._sync_lock = asyncio.Lock()
 
     @property
     def client(self) -> TelegramClient:
@@ -156,6 +230,7 @@ class Bot:
         self._ready.set()
         self._bio_worker_task = asyncio.create_task(self._bio_fetch_worker())
         self._video_poll_task = asyncio.create_task(self._video_poll_worker())
+        self._rejoin_task = asyncio.create_task(self._rejoin_info_worker())
         logger.info("Initialization complete, processing messages")
 
         await self._client.catch_up()
@@ -163,11 +238,200 @@ class Bot:
 
     async def _sync_groups(self) -> None:
         """Syncs all joined Telegram groups and channels to the database."""
-        async for dialog in self._client.iter_dialogs():
-            entity = dialog.entity
-            if isinstance(entity, (Channel, Chat)):
-                await self._db.upsert_group(dialog.id, dialog.name or str(dialog.id))
-        logger.info("Groups synced to database")
+        # One sync at a time: an older scan finishing last must not restore stale memberships or usernames.
+        async with self._sync_lock:
+            started = int(time.time())
+            peers: dict[int, tuple] = {}
+            async for dialog in self._client.iter_dialogs():
+                entity = dialog.entity
+                if not isinstance(entity, (Channel, Chat)):
+                    continue
+                name = dialog.name or str(dialog.id)
+                # Left, deactivated and migrated-away chats stay listed by name, but are neither seen-now nor memberships.
+                if getattr(entity, "left", False) or getattr(entity, "deactivated", False) \
+                        or getattr(entity, "migrated_to", None):
+                    await self._db.upsert_group(dialog.id, name)
+                    continue
+                await self._db.sync_group(dialog.id, name, public_username(entity), started)
+                kind = "basic" if isinstance(entity, Chat) else "broadcast" if entity.broadcast else "megagroup"
+                peers[dialog.id] = (dialog.input_entity, kind)
+            # Swapped in whole: the rejoin task only sees completed syncs, and sends with the typed peers they
+            # returned instead of resolving bare ids (which can collide across chat/channel or cost a lookup).
+            self._sync_peers = peers
+            self._last_sync_at = started
+        logger.info(f"Groups synced to database: member_of={len(peers)}")
+
+    async def _rejoin_info_worker(self) -> None:
+        """Hourly: when enabled, fetches rejoin info for every group that is due."""
+        await self._ready.wait()
+        while self._running:
+            try:
+                if await self._rejoin_enabled():
+                    await self._run_rejoin_pass()
+            except Exception as e:
+                logger.exception(f"Rejoin info pass crashed: {type(e).__name__}: {e}")
+            await asyncio.sleep(REJOIN_CHECK_INTERVAL)
+
+    async def _rejoin_enabled(self) -> bool:
+        return (await self._db.get_setting(REJOIN_ENABLED_SETTING, "false")).strip().lower() == "true"
+
+    async def _run_rejoin_pass(self) -> None:
+        """Checks due groups one by one; progress is per group, so a restart resumes instead of starting over."""
+        due_all = await self._db.get_due_rejoin_groups(int(time.time()) - REJOIN_INTERVAL)
+        if not due_all:
+            return
+        # Memberships are refreshed at most daily, so groups joined or left since startup need no restart.
+        resynced = time.time() - self._last_sync_at >= REJOIN_RESYNC_AGE
+        if resynced:
+            await self._sync_groups()
+        due = [g for g in due_all if g["group_id"] in self._sync_peers]
+        (logger.info if resynced or due else logger.debug)(
+            f"Rejoin info: due={len(due_all)} member_due={len(due)} member_of={len(self._sync_peers)}"
+        )
+        if not due:
+            return
+        counts = {"ok": 0, "failed": 0, "skipped": 0}
+        for g in due:
+            peer = self._sync_peers.get(g["group_id"])
+            if peer is None:  # a refresh finished meanwhile and the account is no longer in it
+                counts["skipped"] += 1
+                continue
+            try:
+                ok = await self._fetch_rejoin_info(g["group_id"], g["group_name"], *peer)
+            except _RejoinStop as e:
+                logger.info(f"Rejoin info pass stopped ({e}): {counts} left={len(due) - sum(counts.values())}")
+                return
+            counts["ok" if ok else "failed"] += 1
+        logger.info(f"Rejoin info pass finished: {counts}")
+
+    async def _rejoin_call(self, request, group_id: int, tag: str, step: str):
+        """One paced request.
+
+        Waits over the client's flood_sleep_threshold are logged per attempt and honored; the third ends the pass
+        unsaved, and Telethon keeps that request type's deadline in memory, so the next pass will not resend early.
+        Shorter waits and Telegram-side errors Telethon retries itself, up to its request_retries (default 5),
+        logging "Sleeping for Ns (Request) on ... flood wait": 1.37 has no per-call way to turn that off.
+        """
+        for attempt in range(1, REJOIN_FLOOD_RETRIES + 1):
+            await asyncio.sleep(random.uniform(*REJOIN_REQUEST_GAP))
+            # Checked right before every send, so switching off also stops retries after a long wait.
+            if not await self._rejoin_enabled():
+                raise _RejoinStop("disabled")
+            if group_id not in self._sync_peers:
+                raise _RejoinStop(f"{step}: no longer a member")
+            try:
+                return await self._client(request)
+            except FloodError as e:
+                seconds = getattr(e, "seconds", None)
+                if seconds is None:  # a bare 420 gives no wait to honor
+                    raise _RejoinStop(f"{step}: {type(e).__name__}: {e}") from e
+                logger.warning(
+                    f"Rejoin info {type(e).__name__} {seconds}s {tag} step={step} "
+                    f"attempt={attempt}/{REJOIN_FLOOD_RETRIES}"
+                )
+                if attempt == REJOIN_FLOOD_RETRIES:
+                    raise _RejoinStop(
+                        f"{step}: {type(e).__name__} {REJOIN_FLOOD_RETRIES} times in a row, last {seconds}s"
+                    ) from e
+                await asyncio.sleep(seconds)
+            except _ACCOUNT_WIDE_ERRORS as e:
+                raise _RejoinStop(f"{step}: {type(e).__name__}: {e}") from e
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise  # stop() is cancelling the worker
+                # Telethon cancels in-flight requests when it disconnects without an error.
+                raise _RejoinStop(f"{step}: request cancelled by disconnect") from None
+
+    async def _fetch_rejoin_info(self, group_id: int, group_name: str, peer, kind: str) -> bool:
+        """Stores one group's about, links in it, linked chat and contactable admins; returns False on any error.
+
+        kind is "basic", "megagroup" or "broadcast" from the dialog sync. The about and admin steps of a megagroup
+        are independent; each writes only what it read, so a failed step keeps its last good value. A stop
+        (switched off, rate-limited, account-wide failure) saves nothing: the group stays due.
+        """
+        tag = f"group={group_name!r}({group_id})"
+        fields: dict = {}
+        problems: list[str] = []
+        try:
+            full = None
+            try:
+                full = await self._rejoin_call(
+                    functions.messages.GetFullChatRequest(peer.chat_id) if kind == "basic"
+                    else functions.channels.GetFullChannelRequest(peer),
+                    group_id, tag, "full",
+                )
+                fields.update(self._parse_full_chat(full, problems))
+            except _RejoinStop:
+                raise
+            except Exception as e:
+                problems.append(f"full: {type(e).__name__}: {e}")
+
+            # Broadcast channels: only channel admins can list channel admins. Basic groups: admins come with the full chat.
+            if kind == "megagroup" or (kind == "basic" and full is not None):
+                try:
+                    if kind == "basic":
+                        if not isinstance(full.full_chat.participants, ChatParticipants):
+                            raise ValueError(f"participants hidden ({type(full.full_chat.participants).__name__})")
+                        participants, users = full.full_chat.participants.participants, full.users
+                    else:
+                        res = await self._rejoin_call(
+                            functions.channels.GetParticipantsRequest(peer, ChannelParticipantsAdmins(), 0, 100, 0),
+                            group_id, tag, "admins",
+                        )
+                        if res.count > len(res.participants):  # keep the last full roster rather than a partial one
+                            raise ValueError(f"incomplete list {len(res.participants)}/{res.count}")
+                        participants, users = res.participants, res.users
+                    # users also carries referenced non-admins (e.g. who promoted an admin); keep only the listed ones.
+                    ids = {p.user_id for p in participants if isinstance(p, _ADMIN_PARTICIPANTS)}
+                    fields["admins"] = "；".join(
+                        f"{' '.join(filter(None, (u.first_name, u.last_name)))} @{public_username(u)}".strip()
+                        for u in users
+                        if isinstance(u, User) and u.id in ids and not u.bot and public_username(u)
+                    )
+                    fields["admins_at"] = int(time.time())
+                except _RejoinStop:
+                    raise
+                except Exception as e:
+                    problems.append(f"admins: {type(e).__name__}: {e}")
+        except _RejoinStop as e:
+            unsaved = f"; unsaved: {'; '.join(problems)}" if problems else ""
+            logger.warning(f"Rejoin info interrupted {tag}: {e}{unsaved}")
+            raise
+        return await self._save_rejoin_info(group_id, tag, fields, problems)
+
+    @staticmethod
+    def _parse_full_chat(full, problems: list[str]) -> dict:
+        fc = full.full_chat
+        about = fc.about or ""
+        fields = {"about": about, "about_links": " ".join(extract_tg_links(about)), "about_at": int(time.time())}
+        linked_id = getattr(fc, "linked_chat_id", None)
+        if not linked_id:
+            fields["linked_chat"] = ""
+            return fields
+        linked = next((c for c in full.chats if c.id == linked_id), None)
+        # Missing, ChatEmpty or *Forbidden: says nothing about the link, so keep the previous value.
+        if not isinstance(linked, (Channel, Chat)):
+            problems.append(f"linked: chat {linked_id} unresolved ({type(linked).__name__})")
+        else:
+            name = public_username(linked)
+            fields["linked_chat"] = f"https://t.me/{name}" if name else f"{linked.title}（私有）"
+        return fields
+
+    async def _save_rejoin_info(self, group_id: int, tag: str, fields: dict, problems: list[str]) -> bool:
+        error = "; ".join(problems) or None
+        await self._db.save_group_rejoin_info(group_id, int(time.time()), error=error, **fields)
+        admins = fields.get("admins")
+        saved = sorted(k for k in fields if not k.endswith("_at")) or "-"
+        summary = (
+            f"{tag} saved={saved} links={len(fields.get('about_links', '').split())} "
+            f"linked={fields.get('linked_chat') or '-'} admins={len(admins.split('；')) if admins else 0}"
+        )
+        if error:
+            logger.warning(f"Rejoin info failed {summary}: {error}")
+            return False
+        logger.info(f"Rejoin info saved {summary}")
+        return True
 
     async def _rebuild_dedup(self) -> None:
         """Rebuilds the dedup engine with today's messages and the current ad-keyword blocklist."""
@@ -829,6 +1093,11 @@ class Bot:
             with suppress(asyncio.CancelledError):
                 await self._video_poll_task
             self._video_poll_task = None
+        if self._rejoin_task:
+            self._rejoin_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._rejoin_task
+            self._rejoin_task = None
         for task in list(self._video_tasks):
             task.cancel()
         await asyncio.gather(*self._video_tasks, return_exceptions=True)

@@ -58,6 +58,8 @@ web/
 | POST | `/alerts/read-all` | 全部（或指定群）标为已读 |
 | POST | `/groups/{id}/alerts` | 保存单群告警规则 |
 | POST | `/groups/{id}/videos` | 保存单群视频存档规则（开关、时间点、窗口分钟、大小上限） |
+| POST | `/groups/{id}/links` | 保存单群手动找回链接 |
+| GET | `/groups/export` | 导出进群清单 CSV（公开链接、手动链接、绑定频道、简介链接、管理员） |
 | GET | `/messages/export` | 原始消息导出（`format=md/json`，日期范围、群组、发送者） |
 | GET | `/search` | 全文搜索 |
 | GET | `/qa` | 历史问答页 |

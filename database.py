@@ -311,7 +311,42 @@ CREATE TABLE IF NOT EXISTS summary_favorites (
 
 CREATE INDEX IF NOT EXISTS idx_summary_favorites_identity ON summary_favorites(biz_date, group_id, biz_period);
 CREATE INDEX IF NOT EXISTS idx_summary_favorites_created ON summary_favorites(created_at);
+
+-- 换号后找回群用：每周任务抓的群简介、绑定频道、管理员。
+-- 某项抓取失败时保留上次成功的内容和它自己的抓取时间，只更新 checked_at 和 last_error；时间都是 UTC 秒。
+CREATE TABLE IF NOT EXISTS group_rejoin_info (
+    group_id INTEGER PRIMARY KEY,
+    about TEXT,
+    about_links TEXT,
+    linked_chat TEXT,
+    about_fetched_at INTEGER,
+    admins TEXT,
+    admins_fetched_at INTEGER,
+    checked_at INTEGER NOT NULL,
+    last_error TEXT
+);
 """
+
+
+
+REJOIN_GROUP_KEYS = ("group_id", "group_name", "is_active", "public_username", "synced_at", "manual_links")
+REJOIN_INFO_KEYS = (
+    "about", "about_links", "linked_chat", "about_fetched_at", "admins", "admins_fetched_at", "checked_at", "last_error",
+)
+REJOIN_ROW_KEYS = REJOIN_GROUP_KEYS + REJOIN_INFO_KEYS
+
+
+def rejoin_rows_sql(group_cols: set[str] | None = None, info_cols: set[str] | None = None) -> str:
+    """SELECT behind get_group_rejoin_rows. Given the columns an older database actually has (the offline export
+    reads it as-is, without migrating), missing ones read as NULL and a missing group_rejoin_info is not joined."""
+    def col(alias: str, key: str, present: set[str] | None) -> str:
+        return f"{alias}.{key}" if present is None or key in present else "NULL"
+
+    select = [col("g", k, group_cols) for k in REJOIN_GROUP_KEYS] + [col("r", k, info_cols) for k in REJOIN_INFO_KEYS]
+    join = "" if info_cols is not None and not info_cols else (
+        "LEFT JOIN group_rejoin_info r ON r.group_id = g.group_id"
+    )
+    return f"SELECT {', '.join(select)} FROM monitored_groups g {join} ORDER BY g.group_name"
 
 
 class Database:
@@ -382,6 +417,10 @@ class Database:
         await self._backfill_url_entries_once()
         await self._migrate_alert_columns()
         await self._migrate_video_columns()
+        for column, ddl in (("public_username", "TEXT"), ("synced_at", "INTEGER"), ("manual_links", "TEXT")):
+            await self._ensure_column(
+                "monitored_groups", column, f"ALTER TABLE monitored_groups ADD COLUMN {column} {ddl} DEFAULT NULL"
+            )
         await self._migrate_summary_tasks()
         await self._migrate_messages_fts()
         await self.conn.commit()
@@ -1527,6 +1566,89 @@ class Database:
             (group_id, group_name),
         )
         await self.conn.commit()
+
+    async def sync_group(self, group_id: int, group_name: str, public_username: str | None, now: int) -> None:
+        """Records a group seen in the dialog list: name, current public username (None = private now), when seen."""
+        await self.conn.execute(
+            """INSERT INTO monitored_groups (group_id, group_name, public_username, synced_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(group_id) DO UPDATE SET group_name = excluded.group_name,
+                                                   public_username = excluded.public_username,
+                                                   synced_at = excluded.synced_at""",
+            (group_id, group_name, public_username, now),
+        )
+        await self.conn.commit()
+
+    async def set_group_manual_links(self, group_id: int, links: str) -> bool:
+        """Saves the user's hand-written rejoin links for a group; returns False if the group is unknown."""
+        cursor = await self.conn.execute(
+            "UPDATE monitored_groups SET manual_links = ? WHERE group_id = ?", (links.strip() or None, group_id)
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def save_group_rejoin_info(
+        self,
+        group_id: int,
+        now: int,
+        *,
+        about: str | None = None,
+        about_links: str | None = None,
+        linked_chat: str | None = None,
+        about_at: int | None = None,
+        admins: str | None = None,
+        admins_at: int | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Records one rejoin-info check; None fields keep the last successful value and its fetch time.
+
+        about_at/admins_at are when each response arrived (default: now when that field is given); checked_at is
+        always now. about/about_links come from the same response and are passed together.
+        """
+        if about is not None and about_at is None:
+            about_at = now
+        if admins is not None and admins_at is None:
+            admins_at = now
+        await self.conn.execute(
+            """INSERT INTO group_rejoin_info
+                   (group_id, about, about_links, linked_chat, about_fetched_at, admins, admins_fetched_at,
+                    checked_at, last_error)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(group_id) DO UPDATE SET
+                   about = COALESCE(excluded.about, about),
+                   about_links = COALESCE(excluded.about_links, about_links),
+                   linked_chat = COALESCE(excluded.linked_chat, linked_chat),
+                   about_fetched_at = COALESCE(excluded.about_fetched_at, about_fetched_at),
+                   admins = COALESCE(excluded.admins, admins),
+                   admins_fetched_at = COALESCE(excluded.admins_fetched_at, admins_fetched_at),
+                   checked_at = excluded.checked_at,
+                   last_error = excluded.last_error""",
+            (
+                group_id, about, about_links, linked_chat, about_at if about is not None else None,
+                admins, admins_at if admins is not None else None, now, error,
+            ),
+        )
+        await self.conn.commit()
+
+    async def get_due_rejoin_groups(self, checked_before: int) -> list[dict]:
+        """Groups never checked or last checked at/before checked_before, least recently checked first.
+
+        Active or not: the caller keeps only groups the account is still in.
+        """
+        cursor = await self.conn.execute(
+            """SELECT g.group_id, g.group_name
+               FROM monitored_groups g
+               LEFT JOIN group_rejoin_info r ON r.group_id = g.group_id
+               WHERE r.checked_at IS NULL OR r.checked_at <= ?
+               ORDER BY r.checked_at, g.group_id""",
+            (checked_before,),
+        )
+        return [{"group_id": r[0], "group_name": r[1]} for r in await cursor.fetchall()]
+
+    async def get_group_rejoin_rows(self) -> list[dict]:
+        """Returns every group (active or not) with everything known for rejoining it after an account loss."""
+        cursor = await self.conn.execute(rejoin_rows_sql())
+        return [dict(zip(REJOIN_ROW_KEYS, row)) for row in await cursor.fetchall()]
 
     async def get_active_groups(self) -> list[dict]:
         """Returns all active monitored groups."""

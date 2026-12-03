@@ -41,6 +41,7 @@ graph TD
 | 数据库 | `database.py` | Schema 定义、CRUD、上下文窗口管理 |
 | 去重 | `dedup.py` | SHA256 + trigram 相似度 + 关键词黑名单 |
 | 摘要 | `summarizer.py` | LLM 调用、消息截断、引用解析 |
+| 找回清单 | `rejoin_export.py` | 进群清单 CSV（Web 导出和账号失效时的离线导出共用） |
 | 调度 | `scheduler.py` | Cron 触发摘要、重试、消息清理 |
 | Web | `web/` | 认证、路由、模板 (dashboard/groups/summaries/messages/settings/alerts) |
 | Mock | `mock/` | 开发用 mock bot + seed data |
@@ -74,7 +75,9 @@ docker compose up --build
 
 ## 数据库 Schema
 
-核心表: `messages`, `summaries`, `context_windows`, `context_messages`, `monitored_groups`, `settings`, `blocked_senders`, `alerts`, `summary_tasks`, `archived_videos`
+核心表: `messages`, `summaries`, `context_windows`, `context_messages`, `monitored_groups`, `settings`, `blocked_senders`, `alerts`, `summary_tasks`, `archived_videos`, `group_rejoin_info`
+
+换号找回：`monitored_groups.public_username`/`synced_at`（同步群列表时写）、`manual_links`（群组页手填），`group_rejoin_info` 存每周任务抓的群简介/绑定频道/管理员；`/groups/export` 和离线命令 `python rejoin_export.py` 共用 `rejoin_export.rejoin_csv`。
 
 全文索引: `messages_fts`（FTS5 trigram，external content，触发器同步）。原始消息摘要后保留 `summary_retention_days` 天，未摘要消息不自动删除。
 

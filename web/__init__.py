@@ -33,6 +33,9 @@ class CSRFContextMiddleware(BaseHTTPMiddleware):
         token = get_csrf_token(request)
         request.state.csrf_token = token
         response = await call_next(request)
+        if request.url.path.startswith("/groups"):
+            # Group pages and the export carry private invite links: keep them out of browser/proxy caches.
+            response.headers["Cache-Control"] = "private, no-store"
         if not request.cookies.get(CSRF_COOKIE):
             set_csrf_cookie(response, token, get_session_max_age(request))
         return response

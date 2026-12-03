@@ -10,10 +10,11 @@ from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from markupsafe import Markup, escape
 
 from database import VIDEO_MAX_MB_DEFAULT, VIDEO_WINDOW_DEFAULT, split_search_terms
+from rejoin_export import rejoin_csv
 from web import templates
 from web.auth import (
     SESSION_DAYS_SETTING,
@@ -246,6 +247,7 @@ async def _settings_form_values(db, config) -> dict:
         "alert_keywords": await db.get_setting("alert_keywords", ""),
         "alert_cooldown_seconds": await db.get_setting("alert_cooldown_seconds", "0"),
         "filter_bot_messages": await db.get_setting("filter_bot_messages", "true"),
+        "rejoin_info_enabled": await db.get_setting("rejoin_info_enabled", "false"),
         "context_radius": await db.get_setting("context_radius", "30"),
         "context_max_rows": await db.get_setting("context_max_rows", "50000"),
     }
@@ -397,7 +399,9 @@ async def _groups_template_context(request: Request) -> dict:
     latest_tasks = await db.get_latest_group_summary_tasks()
     alert_configs = await db.get_group_alert_configs()
     video_configs = await db.get_group_video_configs()
+    rejoin_rows = {r["group_id"]: r for r in await db.get_group_rejoin_rows()}
     for group in groups:
+        group["rejoin"] = rejoin_rows.get(group["group_id"], {})
         group["alert"] = alert_configs.get(
             group["group_id"], {"keywords_raw": "", "cooldown_seconds": 0, "members_enabled": False}
         )
@@ -649,6 +653,45 @@ async def update_group_videos(request: Request, group_id: int):
     context = await _groups_template_context(request)
     context["video_saved_group_id"] = group_id
     return templates.TemplateResponse(request, "groups.html", context)
+
+
+@router.post("/groups/{group_id}/links")
+async def update_group_links(request: Request, group_id: int):
+    """Saves hand-written rejoin links (e.g. a private group's invite link), then re-renders the groups page."""
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+    csrf_err = await _require_csrf(request)
+    if csrf_err:
+        return csrf_err
+
+    form = await request.form()
+    # A missing field is a broken request, not "clear my links"; only an explicitly blank field clears them.
+    if "manual_links" not in form:
+        return HTMLResponse("<p style='color:var(--danger)'>缺少 manual_links</p>", status_code=400)
+    if not await request.app.state.db.set_group_manual_links(group_id, str(form["manual_links"])):
+        return HTMLResponse("<p style='color:var(--danger)'>群组不存在</p>", status_code=404)
+    if not request.headers.get("HX-Request"):
+        # Native (no-JS) submit: redirect so a reload can't resubmit and overwrite a newer edit.
+        return RedirectResponse(f"/groups#group-row-{group_id}", status_code=303)
+    context = await _groups_template_context(request)
+    context["links_saved_group_id"] = group_id
+    return templates.TemplateResponse(request, "groups.html", context)
+
+
+@router.get("/groups/export")
+async def export_group_rejoin_list(request: Request):
+    """Downloads every group with all known ways back in, for rejoining after an account loss."""
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+
+    tz = ZoneInfo(request.app.state.config.tz)
+    return Response(
+        rejoin_csv(await request.app.state.db.get_group_rejoin_rows(), tz),
+        media_type="text/csv; charset=utf-8",
+        headers=_download_headers(f"rejoin-list-{datetime.now(tz).strftime('%Y%m%d')}.csv"),
+    )
 
 
 @router.post("/messages/block-sender")
@@ -1820,7 +1863,7 @@ async def save_settings(request: Request):
                 SESSION_DAYS_SETTING,
                 "system_prompt", "user_prompt", "ad_keywords", "alert_keywords",
                 "alert_cooldown_seconds",
-                "filter_bot_messages", "context_radius", "context_max_rows"):
+                "filter_bot_messages", "rejoin_info_enabled", "context_radius", "context_max_rows"):
         value = form.get(key, "")
         if key == "alert_cooldown_seconds":
             if key not in form:
@@ -1830,6 +1873,11 @@ async def save_settings(request: Request):
             if key not in form or str(value).strip() == "":
                 continue
             value = str(normalize_session_days(value, config.web_session_days))
+        if key == "rejoin_info_enabled":
+            if key not in form:
+                continue
+            # Store the canonical value so the page and the worker always read the same thing.
+            value = "true" if str(value).strip().lower() == "true" else "false"
         if key == "context_radius":
             try:
                 value = str(max(5, min(100, int(value or "30"))))

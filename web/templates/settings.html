@@ -71,6 +71,15 @@
             <div class="form-hint">启用后自动忽略群内机器人（Bot）发送的消息，不采集、不入库</div>
         </div>
 
+        <div class="form-group">
+            <label for="rejoin_info">每周记录群简介、绑定频道和管理员</label>
+            <select id="rejoin_info" name="rejoin_info_enabled">
+                <option value="false" {% if settings.rejoin_info_enabled != "true" %}selected{% endif %}>已禁用（默认）</option>
+                <option value="true" {% if settings.rejoin_info_enabled == "true" %}selected{% endif %}>已启用</option>
+            </select>
+            <div class="form-hint">换号后找回群用，结果在群组页「找回链接」和导出清单里。每小时检查一次，账号还在的每个群（含停用的）每 7 天查一次，第一次打开后一小时内开始；每群调 1～2 次接口，每次间隔 30～60 秒</div>
+        </div>
+
         <div class="section-divider"></div>
 
         <div class="form-group">

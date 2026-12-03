@@ -115,10 +115,13 @@
         <h1>监控群组</h1>
         <p>管理机器人正在监控的所有 Telegram 群组</p>
     </div>
-    <button class="btn btn-sm" hx-post="/groups/sync" hx-target="#groups-container" hx-select="#groups-container" hx-swap="outerHTML">
-        <svg style="width:16px;height:16px;" aria-hidden="true" role="img"><use href="#icon-refresh"></use></svg>
-        刷新群组
-    </button>
+    <div style="display:flex;gap:8px;">
+        <a class="btn btn-sm btn-ghost" href="/groups/export" title="每个群一行：公开链接、手动链接、绑定频道、简介链接、管理员">导出进群清单</a>
+        <button class="btn btn-sm" hx-post="/groups/sync" hx-target="#groups-container" hx-select="#groups-container" hx-swap="outerHTML">
+            <svg style="width:16px;height:16px;" aria-hidden="true" role="img"><use href="#icon-refresh"></use></svg>
+            刷新群组
+        </button>
+    </div>
 </div>
 
 <div class="card animate-fade-in" id="groups-container">
@@ -191,6 +194,43 @@
                                     <span class="frequency-error">{{ video_error }}</span>
                                     {% endif %}
                                     <button type="submit" class="btn btn-sm">保存视频存档</button>
+                                </form>
+                            </details>
+                            {% set r = g.rejoin %}
+                            <details class="alert-config"{% if links_saved_group_id == g.group_id %} open{% endif %}>
+                                <summary>
+                                    找回链接：{% if not r.synced_at %}未同步{% elif r.public_username %}公开{% else %}私有{% endif %}
+                                    {% if r.manual_links %}· 已手填{% endif %}
+                                    {% if r.last_error %}· <span class="task-failed">抓取出错</span>{% endif %}
+                                </summary>
+                                {# method/action keep a private invite out of the URL if HTMX fails to load #}
+                                <form method="post" action="/groups/{{ g.group_id }}/links"
+                                      hx-post="/groups/{{ g.group_id }}/links"
+                                      hx-target="#group-row-{{ g.group_id }}"
+                                      hx-select="#group-row-{{ g.group_id }}"
+                                      hx-swap="outerHTML">
+                                    {% if r.public_username %}
+                                    <span>公开链接：<a href="https://t.me/{{ r.public_username }}" target="_blank" rel="noopener">t.me/{{ r.public_username }}</a></span>
+                                    {% endif %}
+                                    {% if r.synced_at %}
+                                    <span class="frequency-hint">群列表同步于 {{ r.synced_at | timestamp_to_datetime }}</span>
+                                    {% endif %}
+                                    {% if r.about_fetched_at %}
+                                    <span>绑定频道/群：{% if r.linked_chat is none %}未知{% else %}{{ r.linked_chat or "无" }}{% endif %}</span>
+                                    <span>简介里的链接：{{ r.about_links or "无" }}</span>
+                                    <span class="frequency-hint">简介抓取于 {{ r.about_fetched_at | timestamp_to_datetime }}</span>
+                                    {% endif %}
+                                    {% if r.admins_fetched_at %}
+                                    <span>管理员：{{ r.admins or "无（没有带 @用户名 的管理员）" }}</span>
+                                    <span class="frequency-hint">管理员抓取于 {{ r.admins_fetched_at | timestamp_to_datetime }}</span>
+                                    {% endif %}
+                                    {% if r.last_error %}
+                                    <span class="task-error-inline">最近一次检查 {{ r.checked_at | timestamp_to_datetime }} 出错：{{ r.last_error }}</span>
+                                    {% endif %}
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token_value(request) }}">
+                                    <label for="manual-links-{{ g.group_id }}">手动链接（邀请链接、备用群等，会写进导出清单）</label>
+                                    <textarea id="manual-links-{{ g.group_id }}" name="manual_links" rows="2">{{ r.manual_links or "" }}</textarea>
+                                    <button type="submit" class="btn btn-sm">保存链接</button>
                                 </form>
                             </details>
                         </div>
