@@ -34,8 +34,8 @@ async def main() -> None:
     bot = Bot(config, db, dedup)
     summarizer = Summarizer(config, db)
 
-    async def send_to_owner(text: str) -> None:
-        await bot.client.send_message(config.owner_id, text)
+    async def send_to_owner(text: str, **kwargs) -> None:
+        await bot.client.send_message(config.owner_id, text, **kwargs)
 
     bot.set_alert_callback(send_to_owner)
     scheduler = SummaryScheduler(config, summarizer, db=db, send_callback=send_to_owner)
