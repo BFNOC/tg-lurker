@@ -118,10 +118,17 @@ _ACCOUNT_WIDE_ERRORS = (OSError, ServerError, TimedOutError, AuthKeyError, AuthK
 
 
 class GroupUnavailable(Exception):
-    """A video group Telegram still answers, but with an empty history: banned for everyone, or no longer joined."""
+    """A video group Telegram still answers, but with an empty history: banned for everyone, or no longer joined.
+
+    terms: banned for violating Telegram's Terms of Service, which does not come back.
+    """
+
+    def __init__(self, reason: str, terms: bool = False):
+        super().__init__(reason)
+        self.terms = terms
 
 
-def unavailable_reason(entity) -> str | None:
+def unavailable_error(entity) -> GroupUnavailable | None:
     """Why a chat answering reads with an empty history is actually gone, or None if it is just quiet.
 
     A group banned for its Terms of Service comes back as restricted with a platform "all" reason and zero messages;
@@ -129,9 +136,11 @@ def unavailable_reason(entity) -> str | None:
     """
     reasons = [r for r in getattr(entity, "restriction_reason", None) or [] if r.platform == "all"]
     if getattr(entity, "restricted", False) and reasons:
-        return "; ".join(f"{r.reason}: {r.text}" for r in reasons)
+        return GroupUnavailable(
+            "; ".join(f"{r.reason}: {r.text}" for r in reasons), terms=any(r.reason == "terms" for r in reasons)
+        )
     if getattr(entity, "left", False):
-        return "no longer a member of this group"
+        return GroupUnavailable("no longer a member of this group")
     return None
 
 
@@ -918,9 +927,10 @@ class Bot:
             await self._db.set_group_video_lost(gid, None)
             del self._video_lost[gid]
             logger.info(f"Video group {gid} no longer archived, cleared its unreachable mark")
-        stale = [n for n in self._video_notices if n["gid"] not in enabled]
+        # gid None: a notice that outlives the group's archive (the terms-ban close notice) and must still be sent.
+        stale = [n for n in self._video_notices if n["gid"] is not None and n["gid"] not in enabled]
         if stale:
-            self._video_notices = [n for n in self._video_notices if n["gid"] in enabled]
+            self._video_notices = [n for n in self._video_notices if n["gid"] is None or n["gid"] in enabled]
             await self._save_video_notices()
             logger.info(f"Dropped {len(stale)} pending video notices of groups no longer archived: "
                         f"{sorted({n['gid'] for n in stale})}")
@@ -942,9 +952,9 @@ class Bot:
                 if not messages:
                     # A banned group answers reads without error, just with an empty history, so look at the chat
                     # itself. ponytail: one extra request per quiet video group per tick; fine for a handful.
-                    reason = unavailable_reason(await self._client.get_entity(gid))
-                    if reason:
-                        raise GroupUnavailable(reason)
+                    unavailable = unavailable_error(await self._client.get_entity(gid))
+                    if unavailable:
+                        raise unavailable
             except FloodWaitError:
                 raise
             except Exception as e:
@@ -1002,6 +1012,9 @@ class Bot:
         count, since = self._video_poll_failures.get(gid, (0, int(time.time())))
         count += 1
         self._video_poll_failures[gid] = (count, since)
+        if isinstance(e, GroupUnavailable) and e.terms and (gid in self._video_lost or count >= VIDEO_LOST_AFTER):
+            await self._close_terms_banned(gid, name, tag, since, count, error)
+            return
         if gid in self._video_lost:
             if str(count).rstrip("0") == "1":  # 1st, 10th, 100th... after the mark: no per-minute log flood
                 logger.warning(f"Video poll still failing {tag} unreachable_since={self._video_lost[gid]} "
@@ -1021,6 +1034,26 @@ class Bot:
         self._video_lost[gid] = since
         self._video_poll_failures[gid] = (0, since)  # post-mark failures are sampled from 1
         logger.warning(f"Video group unreachable {tag}: {count} failures since {since}, last {error}")
+
+    async def _close_terms_banned(self, gid: int, name: str, tag: str, since: int, count: int, error: str) -> None:
+        """A group banned for Telegram's Terms of Service does not come back: notify once, switch its archive off.
+
+        Polling stops with the archive; the next tick clears its cursor, failure count and any unreachable mark.
+        """
+        cfg = self._video_configs.get(gid)
+        if not cfg or not cfg["enabled"]:
+            logger.info(f"Video archive already off for terms-banned {tag}, nothing to close")
+            return
+        closing = "已自动关闭这个群的视频存档，以后不再检查；解封后到群组页手动重新打开"
+        if gid in self._video_lost:  # unreachable notice already sent by an earlier version
+            text = f"🚫 视频存档群因违反 Telegram 服务条款被封：{name}（{gid}）\n{error}\n{closing}"
+        else:
+            text = f"{await self._video_lost_text(gid, name, since, count, error)}\n{closing}"
+        # Notice first: a crash before the switch-off repeats it on restart instead of losing it.
+        await self._record_video_notice(gid, name, "群被封，已关闭视频存档", text, outlives_archive=True)
+        await self._db.update_group_video_config(gid, False, cfg["times_raw"], cfg["window_minutes"], cfg["max_mb"])
+        await self._reload_video_configs()
+        logger.warning(f"Video group banned for terms {tag}: archive switched off, polling stopped ({error})")
 
     async def _video_poll_succeeded(self, gid: int, name: str, tag: str) -> None:
         """Resets the failure count; a group marked unreachable is announced as recovered."""
@@ -1063,17 +1096,20 @@ class Bot:
         lines += ["找回线索（每周留底）：", *found] if found else ["没有留底的找回线索"]
         return "\n".join(lines)
 
-    async def _record_video_notice(self, gid: int, name: str, keyword: str, text: str) -> None:
+    async def _record_video_notice(
+        self, gid: int, name: str, keyword: str, text: str, outlives_archive: bool = False
+    ) -> None:
         """Records a notice on the alerts page and queues its push (sent at the end of the poll tick).
 
         Errors propagate: the caller has not changed state yet, so the next tick redoes the whole step.
+        outlives_archive: keep the push even after the group's archive is off (otherwise such notices are dropped).
         """
         await self._db.insert_alert(
             group_id=gid, group_name=name, sender_id=None, sender_name="tg-lurker", keywords=keyword, message_text=text,
         )
         if len(text) > VIDEO_NOTICE_MAX:
             text = text[: VIDEO_NOTICE_MAX - 20] + "\n…（完整找回线索见群组页）"
-        self._video_notices.append({"gid": gid, "text": text})
+        self._video_notices.append({"gid": None if outlives_archive else gid, "text": text})
         await self._save_video_notices()
 
     async def _save_video_notices(self) -> None:

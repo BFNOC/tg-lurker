@@ -30,6 +30,11 @@ BANNED = SimpleNamespace(  # what Telegram returned for a real banned group in t
     )],
     left=False,
 )
+BANNED_OTHER = SimpleNamespace(  # banned everywhere, but not for the Terms of Service: handled like any unreachable group
+    restricted=True,
+    restriction_reason=[SimpleNamespace(platform="all", reason="copyright", text="unavailable due to copyright")],
+    left=False,
+)
 
 
 class Client:
@@ -259,16 +264,16 @@ def test_groups_page_shows_unreachable_badge(env):
     assert '<span class="badge badge-bad">打不开了 · ' in response.text
 
 
-def test_banned_group_answering_with_empty_history_is_marked_unreachable(env):
+def test_group_banned_everywhere_with_empty_history_is_marked_unreachable(env):
     db, bot, pushes, _ = env
     cursors = {GID: 10}
-    bot._client.entity = BANNED
+    bot._client.entity = BANNED_OTHER
     _poll(bot, cursors, VIDEO_LOST_AFTER - 1)
     assert pushes == []
     _poll(bot, cursors)
 
     assert len(pushes) == 1
-    assert "GroupUnavailable: terms: This group can’t be displayed" in pushes[0]
+    assert "GroupUnavailable: copyright: unavailable due to copyright" in pushes[0]
     assert _alerts(db) == ["群打不开了"]
 
     bot._client.entity = QUIET  # unbanned: an empty page from a normal group is just a quiet group
@@ -302,3 +307,55 @@ def test_quiet_left_and_platform_only_restricted_groups(env):
     bot._client.entity = SimpleNamespace(restricted=False, restriction_reason=None, left=True)
     _poll(bot, cursors, VIDEO_LOST_AFTER)
     assert len(pushes) == 1 and "no longer a member" in pushes[0]
+
+
+def _archive_enabled(db: Database) -> bool:
+    return asyncio.run(db.get_group_video_configs())[GID]["enabled"]
+
+
+def test_terms_banned_group_gets_its_archive_closed_after_one_notice(env):
+    db, bot, pushes, _ = env
+    asyncio.run(db.update_group_video_config(GID, True, "", 10, 2048))
+    cursors = {GID: 10}
+    bot._client.entity = BANNED
+    _poll(bot, cursors, VIDEO_LOST_AFTER - 1)
+    assert pushes == [] and _archive_enabled(db)
+    _poll(bot, cursors)
+
+    assert len(pushes) == 1
+    assert "GroupUnavailable: terms: This group can’t be displayed" in pushes[0]
+    assert "https://t.me/oldvideos" in pushes[0] and "已自动关闭这个群的视频存档" in pushes[0]
+    assert _alerts(db) == ["群被封，已关闭视频存档"]
+    assert not _archive_enabled(db) and not bot._video_configs[GID]["enabled"]
+
+    reads = len(bot._client.calls)
+    _poll(bot, cursors, 5)
+    assert len(bot._client.calls) == reads  # polling stopped with the archive
+    assert len(pushes) == 1 and cursors == {}
+    assert asyncio.run(db.get_video_lost_groups()) == {}
+
+
+def test_terms_close_notice_survives_a_failed_push(env):
+    db, bot, pushes, _ = env
+    asyncio.run(db.update_group_video_config(GID, True, "", 10, 2048))
+    pushes.fail = 1
+    bot._client.entity = BANNED
+    cursors = {GID: 10}
+    _poll(bot, cursors, VIDEO_LOST_AFTER)
+    assert pushes == [] and not _archive_enabled(db)
+    _poll(bot, cursors)  # archive is off, yet its close notice is still delivered
+    assert len(pushes) == 1 and "已自动关闭这个群的视频存档" in pushes[0]
+
+
+def test_group_already_marked_unreachable_is_closed_with_a_short_notice(env):
+    db, bot, pushes, _ = env
+    asyncio.run(db.update_group_video_config(GID, True, "", 10, 2048))
+    asyncio.run(db.set_group_video_lost(GID, 1_800_000_000, 10))  # marked by an earlier version, notice already sent
+    bot._client.entity = BANNED
+    _poll(bot, {}, 1)
+
+    assert len(pushes) == 1
+    assert pushes[0].startswith("🚫 视频存档群因违反 Telegram 服务条款被封：视频群（-100）")
+    assert not _archive_enabled(db)
+    _poll(bot, {}, 1)
+    assert asyncio.run(db.get_video_lost_groups()) == {}
