@@ -21,13 +21,31 @@ GID = -100
 CFG = {"enabled": True, "times": [], "times_raw": "", "window_minutes": 10, "max_mb": 2048}
 
 
+QUIET = SimpleNamespace(restricted=False, restriction_reason=None, left=False)
+BANNED = SimpleNamespace(  # what Telegram returned for a real banned group in the field
+    restricted=True,
+    restriction_reason=[SimpleNamespace(
+        platform="all", reason="terms",
+        text="This group can’t be displayed because it violated Telegram's Terms of Service.",
+    )],
+    left=False,
+)
+
+
 class Client:
-    """get_messages fails with whatever `error` holds, else returns an empty page; records each call."""
+    """get_messages fails with whatever `error` holds, else returns an empty page; records each call.
+
+    get_entity returns `entity`, a quiet group unless a test swaps in a banned one.
+    """
 
     def __init__(self):
         self.error: Exception | None = None
         self.calls: list[tuple[int, int, bool]] = []
         self.before_raise = None
+        self.entity = QUIET
+
+    async def get_entity(self, gid):
+        return self.entity
 
     async def get_messages(self, gid, limit, min_id=0, reverse=False):
         self.calls.append((gid, min_id, reverse))
@@ -239,3 +257,48 @@ def test_groups_page_shows_unreachable_badge(env):
         response = client.get("/groups")
     assert response.status_code == 200
     assert '<span class="badge badge-bad">打不开了 · ' in response.text
+
+
+def test_banned_group_answering_with_empty_history_is_marked_unreachable(env):
+    db, bot, pushes, _ = env
+    cursors = {GID: 10}
+    bot._client.entity = BANNED
+    _poll(bot, cursors, VIDEO_LOST_AFTER - 1)
+    assert pushes == []
+    _poll(bot, cursors)
+
+    assert len(pushes) == 1
+    assert "GroupUnavailable: terms: This group can’t be displayed" in pushes[0]
+    assert _alerts(db) == ["群打不开了"]
+
+    bot._client.entity = QUIET  # unbanned: an empty page from a normal group is just a quiet group
+    _poll(bot, cursors)
+    assert len(pushes) == 2 and "恢复访问" in pushes[1]
+
+
+def test_banned_group_is_caught_at_baseline_too(env):
+    _db, bot, pushes, _ = env
+    bot._client.entity = BANNED
+
+    async def empty_history(gid, limit, min_id=0, reverse=False):
+        return []
+
+    bot._client.get_messages = empty_history
+    _poll(bot, {}, VIDEO_LOST_AFTER)
+    assert len(pushes) == 1 and "GroupUnavailable" in pushes[0]
+
+
+def test_quiet_left_and_platform_only_restricted_groups(env):
+    _db, bot, pushes, _ = env
+    cursors = {GID: 10}
+    _poll(bot, cursors, VIDEO_LOST_AFTER * 2)  # quiet group: empty pages, unrestricted entity
+    bot._client.entity = SimpleNamespace(
+        restricted=True, left=False,
+        restriction_reason=[SimpleNamespace(platform="ios", reason="porn", text="hidden on iOS")],
+    )
+    _poll(bot, cursors, VIDEO_LOST_AFTER * 2)
+    assert pushes == []
+
+    bot._client.entity = SimpleNamespace(restricted=False, restriction_reason=None, left=True)
+    _poll(bot, cursors, VIDEO_LOST_AFTER)
+    assert len(pushes) == 1 and "no longer a member" in pushes[0]

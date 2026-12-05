@@ -117,6 +117,24 @@ _ACCOUNT_WIDE_ERRORS = (OSError, ServerError, TimedOutError, AuthKeyError, AuthK
                         PeerFloodError)
 
 
+class GroupUnavailable(Exception):
+    """A video group Telegram still answers, but with an empty history: banned for everyone, or no longer joined."""
+
+
+def unavailable_reason(entity) -> str | None:
+    """Why a chat answering reads with an empty history is actually gone, or None if it is just quiet.
+
+    A group banned for its Terms of Service comes back as restricted with a platform "all" reason and zero messages;
+    platform-specific restrictions (e.g. "ios") still return history to this client, so they do not count.
+    """
+    reasons = [r for r in getattr(entity, "restriction_reason", None) or [] if r.platform == "all"]
+    if getattr(entity, "restricted", False) and reasons:
+        return "; ".join(f"{r.reason}: {r.text}" for r in reasons)
+    if getattr(entity, "left", False):
+        return "no longer a member of this group"
+    return None
+
+
 class _RejoinStop(Exception):
     """Ends the current rejoin-info pass unsaved: switched off, rate-limited, or an account-wide failure."""
 
@@ -921,6 +939,12 @@ class Bot:
                         logger.info(f"Video poll baseline {tag} msg={cursors[gid]}")
                     else:
                         logger.warning(f"Video poll baseline {tag}: history empty, retrying next tick")
+                if not messages:
+                    # A banned group answers reads without error, just with an empty history, so look at the chat
+                    # itself. ponytail: one extra request per quiet video group per tick; fine for a handful.
+                    reason = unavailable_reason(await self._client.get_entity(gid))
+                    if reason:
+                        raise GroupUnavailable(reason)
             except FloodWaitError:
                 raise
             except Exception as e:
