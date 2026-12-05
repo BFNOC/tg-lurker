@@ -50,6 +50,7 @@ web/
 | GET | `/settings` | 设置页 |
 | POST | `/settings` | 保存设置 |
 | POST | `/summary/trigger` | 手动触发摘要 |
+| GET | `/summary/progress` | 手动摘要进度（`id=` 为提交时带的 `progress_id`，跑完后返回 `unknown`） |
 | POST | `/summary/debug-curl` | 生成调试 curl |
 | GET | `/api/context/{window_id}` | 获取上下文消息 |
 | POST | `/api/context/fetch-telegram` | 从 TG 拉取上下文 |

@@ -145,8 +145,9 @@
         </p>
 
         <form hx-post="/summary/trigger" hx-target="#summary-result" hx-indicator="#summary-spinner"
-              hx-on::before-request="this.querySelector('.btn').disabled=true; document.getElementById('summary-progress').style.display='flex';"
-              hx-on::after-request="this.querySelector('.btn').disabled=false; document.getElementById('summary-progress').style.display='none';">
+              hx-vals='js:{progress_id: newSummaryProgressId()}'
+              hx-on::before-request="this.querySelector('.btn').disabled=true; document.getElementById('summary-progress').style.display='flex'; startSummaryProgress();"
+              hx-on::after-request="this.querySelector('.btn').disabled=false; document.getElementById('summary-progress').style.display='none'; stopSummaryProgress();">
             <div class="form-group">
                 <label>目标日期</label>
                 <select name="biz_date">
@@ -200,7 +201,7 @@
 
             <div id="summary-progress" style="display:none; align-items:center; gap:10px; margin-top:16px; padding:14px 18px; background:var(--accent-light); border-radius:var(--radius-sm); font-size:14px; font-weight:600; color:var(--accent);">
                 <div class="spinner" style="border-color:var(--accent-pale); border-top-color:var(--accent);"></div>
-                <span>正在调用 LLM 生成摘要，请稍候（通常需要 10-30 秒）...</span>
+                <span id="summary-progress-text">正在提交摘要任务...</span>
             </div>
         </form>
 
@@ -277,6 +278,43 @@
         document.querySelectorAll('.chip.selected').forEach(el => {
             toggleGroupChip(el, el.dataset.id);
         });
+    }
+
+    // Manual summary is one blocking request; poll /summary/progress meanwhile to show which group is running.
+    let summaryProgressId = '';
+    let summaryPollTimer = null;
+
+    function newSummaryProgressId() {
+        summaryProgressId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+        return summaryProgressId;
+    }
+
+    function startSummaryProgress() {
+        const text = document.getElementById('summary-progress-text');
+        const id = summaryProgressId;
+        const started = Date.now();
+        text.textContent = '正在提交摘要任务...';
+        clearInterval(summaryPollTimer);
+        summaryPollTimer = setInterval(async () => {
+            let p = {state: 'unknown'};
+            try {
+                p = await (await fetch('/summary/progress?id=' + encodeURIComponent(id))).json();
+            } catch (e) {
+                console.warn('summary progress poll failed', e);
+            }
+            if (id !== summaryProgressId) return;
+            let msg = '正在生成摘要';
+            if (p.state === 'waiting') msg = '前面还有摘要任务在跑，排队中';
+            else if (p.state === 'running') msg = `正在摘要第 ${Math.min(p.done + 1, p.total)}/${p.total} 个群：${p.current || ''}`;
+            else if (p.state === 'cleanup') msg = `${p.total} 个群已处理完，正在收尾`;
+            if (p.failed && p.failed.length) msg += `，失败 ${p.failed.length} 个：${p.failed.join('、')}`;
+            text.textContent = `${msg}（已用 ${Math.round((Date.now() - started) / 1000)} 秒）`;
+        }, 1000);
+    }
+
+    function stopSummaryProgress() {
+        clearInterval(summaryPollTimer);
+        summaryPollTimer = null;
     }
 </script>
 {% endblock %}

@@ -2027,6 +2027,11 @@ async def test_llm_provider(request: Request):
     return JSONResponse({"ok": True, "message": f"连接成功：{model} 可用。"})
 
 
+# Progress of in-flight manual summaries keyed by the page's progress_id, polled by the dashboard.
+# ponytail: in-process dict, fine for the single uvicorn worker; entries are removed when the request ends.
+_summary_progress: dict[str, dict] = {}
+
+
 @router.post("/summary/trigger")
 async def trigger_summary(request: Request):
     """Manually triggers summary generation and returns the result report."""
@@ -2041,6 +2046,7 @@ async def trigger_summary(request: Request):
     if scheduler is None:
         return HTMLResponse("<p style='color:var(--danger)'>Scheduler not available</p>")
 
+    progress_id = ""
     try:
         import html as html_mod
         form = await request.form()
@@ -2050,14 +2056,40 @@ async def trigger_summary(request: Request):
         tz = ZoneInfo(request.app.state.config.tz)
         now = datetime.now(tz)
         biz_period = f"manual_{now.strftime('%H:%M:%S')}"
+        progress_id = str(form.get("progress_id") or "")[:64]
+        progress: dict = {"state": "waiting"}
+        if progress_id:
+            _summary_progress[progress_id] = progress
 
-        results = await scheduler.trigger_now(group_ids=group_ids, biz_date=target_date, biz_period=biz_period)
+        results = await scheduler.trigger_now(
+            group_ids=group_ids, biz_date=target_date, biz_period=biz_period, progress=progress
+        )
         report = request.app.state.scheduler._summarizer.format_report(results)
         escaped = html_mod.escape(report)
         return HTMLResponse(f"<pre class='whitespace-pre-wrap' style='font-size:13px;line-height:1.7;'>{escaped}</pre>")
     except Exception as e:
         import html as html_mod
         return HTMLResponse(f"<p style='color:var(--danger)'>Error: {html_mod.escape(str(e))}</p>")
+    finally:
+        _summary_progress.pop(progress_id, None)
+
+
+@router.get("/summary/progress")
+async def summary_progress(request: Request, id: str = ""):
+    """Returns the progress of a running manual summary; state is unknown once it has finished."""
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+    progress = _summary_progress.get(id)
+    if progress is None:
+        return JSONResponse({"state": "unknown"})
+    return JSONResponse({
+        "state": progress["state"],
+        "total": progress.get("total", 0),
+        "done": progress.get("done", 0),
+        "current": progress.get("current"),
+        "failed": list(progress.get("failed", [])),
+    })
 
 
 @router.post("/summary/debug-curl")

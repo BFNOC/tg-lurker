@@ -30,7 +30,7 @@ class FakeSummarizer:
         self._daily_results = daily_results
         self._incremental = incremental
 
-    async def run_daily_summary(self, group_ids=None, biz_date=None, biz_period="daily", skip_existing=False):
+    async def run_daily_summary(self, group_ids=None, biz_date=None, biz_period="daily", skip_existing=False, progress=None):
         self.biz_dates = getattr(self, "biz_dates", []) + [biz_date]
         result = self._daily_results.pop(0)
         if isinstance(result, Exception):
@@ -183,3 +183,62 @@ def test_dashboard_and_groups_render_task_status(db, tmp_path):
         response = client.get("/groups")
         assert response.status_code == 200
         assert "RuntimeError: group boom" in response.text
+
+
+def test_manual_summary_progress_tracks_each_group(db, tmp_path):
+    asyncio.run(db.conn.execute("INSERT INTO monitored_groups (group_id, group_name) VALUES (-200, '群B')"))
+    asyncio.run(db.conn.commit())
+    asyncio.run(db.insert_message(-200, "群B", 1, sender_id=1, sender_name="u", text="hi",
+                                  timestamp=1_800_000_000, biz_date="2026-06-18"))
+    summarizer = Summarizer(_config(str(tmp_path / "t.db")), db)
+    progress = {"state": "waiting"}
+    seen = []
+
+    async def failing_group(biz_date, group_id, group_name):
+        seen.append((progress["state"], progress["done"], progress["total"], progress["current"]))
+        return None
+
+    summarizer.summarize_group = failing_group
+    asyncio.run(summarizer.run_daily_summary(biz_date="2026-06-18", biz_period="manual_10:00:00", progress=progress))
+
+    assert [s[:3] for s in seen] == [("running", 0, 2), ("running", 1, 2)]
+    assert sorted(s[3] for s in seen) == ["群", "群B"]
+    assert (progress["state"], progress["done"], progress["current"], progress["failed"]) == ("cleanup", 2, None, ["群B"])
+
+
+def test_summary_progress_endpoint(db, tmp_path):
+    from web import routes
+
+    app = create_app(_config(str(tmp_path / "t.db")), db)
+    with TestClient(app) as client:
+        assert client.get("/summary/progress?id=x", follow_redirects=False).status_code == 303
+        client.post("/login", data={"password": "secret"}, follow_redirects=False)
+        assert client.get("/summary/progress?id=x").json() == {"state": "unknown"}
+        routes._summary_progress["x"] = {"state": "running", "total": 3, "done": 1, "current": "群", "failed": ["群B"]}
+        try:
+            assert client.get("/summary/progress?id=x").json() == {
+                "state": "running", "total": 3, "done": 1, "current": "群", "failed": ["群B"],
+            }
+        finally:
+            routes._summary_progress.clear()
+
+
+def test_trigger_route_registers_progress_only_while_running(db, tmp_path):
+    from web import routes
+    from web.auth import CSRF_COOKIE
+
+    class FakeScheduler:
+        _summarizer = FakeSummarizer()
+
+        async def trigger_now(self, group_ids=None, biz_date=None, biz_period=None, progress=None):
+            self.registered = routes._summary_progress.get("p1") is progress
+            return _results(1)
+
+    sched = FakeScheduler()
+    app = create_app(_config(str(tmp_path / "t.db")), db, scheduler=sched)
+    with TestClient(app) as client:
+        client.post("/login", data={"password": "secret"}, follow_redirects=False)
+        response = client.post("/summary/trigger", data={"progress_id": "p1", "csrf_token": client.cookies.get(CSRF_COOKIE)})
+    assert response.status_code == 200 and "report" in response.text
+    assert sched.registered is True
+    assert "p1" not in routes._summary_progress

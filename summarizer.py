@@ -463,10 +463,14 @@ class Summarizer:
         biz_date: str | None = None,
         biz_period: str = "daily",
         skip_existing: bool = False,
+        progress: dict | None = None,
     ) -> dict:
-        """Runs summaries for all active groups and returns aggregated results."""
+        """Runs summaries for all active groups and returns aggregated results.
+
+        progress, when given, is updated in place group by group so the web UI can poll it.
+        """
         async with self._lock:
-            return await self._execute_summary(group_ids, biz_date, biz_period, skip_existing)
+            return await self._execute_summary(group_ids, biz_date, biz_period, skip_existing, progress)
 
     async def _get_context_radius(self) -> int:
         """Returns the context radius setting, clamped between 5 and 100."""
@@ -481,6 +485,7 @@ class Summarizer:
         biz_date: str | None = None,
         biz_period: str = "daily",
         skip_existing: bool = False,
+        progress: dict | None = None,
     ) -> dict:
         """Iterates over active groups, summarizes each, and builds context windows."""
         if biz_date is None:
@@ -499,10 +504,14 @@ class Summarizer:
             "failed": [],
             "errors": [],
         }
+        if progress is None:
+            progress = {}
+        progress.update(state="running", total=len(active_groups), done=0, current=None, failed=results["failed"])
 
-        for group in active_groups:
+        for i, group in enumerate(active_groups):
             group_id = group["group_id"]
             group_name = group["group_name"]
+            progress.update(done=i, current=group_name)
 
             if skip_existing and await self._db.summary_exists(biz_date, group_id, biz_period):
                 continue
@@ -542,6 +551,7 @@ class Summarizer:
 
             await asyncio.sleep(1)
 
+        progress.update(state="cleanup", done=len(active_groups), current=None)
         await self._cleanup_expired()
 
         return results

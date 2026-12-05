@@ -235,6 +235,7 @@ class SummaryScheduler:
         group_ids: list[int] | None = None,
         biz_date: str | None = None,
         biz_period: str | None = None,
+        progress: dict | None = None,
     ) -> dict:
         """Triggers an immediate summary for the specified groups or all groups, recording a manual task."""
         group_id = group_ids[0] if group_ids and len(group_ids) == 1 else None
@@ -242,7 +243,9 @@ class SummaryScheduler:
             "manual", "manual", group_id=group_id, biz_date=biz_date, biz_period=biz_period
         )
         try:
-            results = await self._summarizer.run_daily_summary(group_ids, biz_date, biz_period=biz_period or "daily")
+            results = await self._summarizer.run_daily_summary(
+                group_ids, biz_date, biz_period=biz_period or "daily", progress=progress
+            )
         except Exception as e:
             await self._db.finish_summary_task(task_id, "failed", error=_error_text(e))
             raise
