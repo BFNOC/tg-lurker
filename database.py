@@ -552,6 +552,25 @@ class Database:
             overview[key] = _summary_task_row(row) if row else None
         return overview
 
+    async def get_failed_summary_scopes(self) -> list[dict]:
+        """Returns the latest finished attempt of each scheduled scope (global, group:<id>) when it failed or was interrupted.
+
+        Skipped attempts are ignored because they do not summarize the failed period; manual runs are
+        excluded because their error is shown to the operator who triggered them.
+        """
+        cursor = await self.conn.execute(
+            f"""SELECT {_SUMMARY_TASK_COLUMNS} FROM (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY scope ORDER BY COALESCE(finished_at, started_at) DESC, id DESC
+                    ) AS rn
+                    FROM summary_tasks
+                    WHERE scope != 'manual' AND status IN ('success', 'failed', 'interrupted')
+                )
+                WHERE rn = 1 AND status != 'success'
+                ORDER BY id DESC"""
+        )
+        return [_summary_task_row(r) for r in await cursor.fetchall()]
+
     async def get_latest_group_summary_tasks(self) -> dict[int, dict]:
         """Returns the latest per-group (custom cron) summary attempt keyed by group_id."""
         cursor = await self.conn.execute(
@@ -1354,6 +1373,16 @@ class Database:
             (since_date,),
         )
         return {r[0]: r[1] for r in await cursor.fetchall()}
+
+    async def get_daily_summary_message_counts(self, since_date: str) -> dict[str, int]:
+        """Sums the message counts recorded on auto (non-manual) summaries per business date on or after since_date."""
+        cursor = await self.conn.execute(
+            """SELECT biz_date, SUM(message_count) FROM summaries
+               WHERE biz_date >= ? AND biz_period NOT LIKE 'manual_%'
+               GROUP BY biz_date""",
+            (since_date,),
+        )
+        return {r[0]: r[1] or 0 for r in await cursor.fetchall()}
 
     async def get_summary(self, summary_id: int) -> dict | None:
         """Returns one summary row with favorite metadata but without context messages."""

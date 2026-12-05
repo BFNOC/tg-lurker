@@ -111,13 +111,13 @@
   <div>
     <div class="card hero">
       <div class="hero-head">
-        <h2>今日概况</h2>
+        <h1>今日概况</h1>
         <a class="btn" href="#manual-summary">手动摘要<svg class="i" aria-hidden="true"><use href="#icon-chev"/></svg></a>
       </div>
       <div class="metrics">
         <div><span class="k">今日消息</span><a class="v" href="/messages">{{ msg_count }}</a><span class="s">{{ biz_date }}</span></div>
         <div><span class="k">监控群组</span><a class="v" href="/groups">{{ group_count }}</a><span class="s">已启用监控的群</span></div>
-        <div><span class="k">上次摘要</span><span class="v sm">{{ last_summary or "今天还没有" }}</span><span class="s">今天最近一次生成</span></div>
+        <div><span class="k">上次摘要</span><span class="v sm">{{ last_summary or "今天还没有" }}</span><span class="s">今天日期下最近一次生成</span></div>
       </div>
       <div class="hero-foot">
         <span><span class="status-dot {{ 'online' if connected else 'offline' }}" aria-hidden="true"></span>&nbsp; 机器人{{ "在线" if connected else "离线" }}</span>
@@ -127,7 +127,7 @@
 
     <div class="card">
       <div class="card-title"><svg aria-hidden="true"><use href="#icon-pulse"></use></svg>近 {{ trend|length }} 天消息数<span class="more muted" style="font-weight:400;font-size:13px">原始消息已清理的日子按摘要记下的条数</span></div>
-      <div class="bars">{% for d in trend %}<div class="{{ 'hot' if d.hot }}" style="height:{{ d.h }}%" data-tip="{{ d.day }} · {{ d.n }} 条"></div>{% endfor %}</div>
+      <div class="bars">{% for d in trend %}<div class="{{ 'hot' if d.hot }}" style="height:{{ d.h }}%" data-tip="{{ d.day }} · {{ d.n }} 条" role="img" aria-label="{{ d.day }} {{ d.n }} 条"></div>{% endfor %}</div>
       <div class="bars-axis"><span>{{ trend[0].day }}</span><span>今天</span></div>
     </div>
 
@@ -216,7 +216,7 @@
         <a class="row" href="/groups">监控群组<b>{{ group_count }}</b><svg class="i" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
         <a class="row" href="/settings">下次全局摘要<b>{{ next_global_run | timestamp_to_datetime if next_global_run else "未排程" }}</b><svg class="i" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
         <a class="row" href="/summaries">最近成功<b>{{ last_ok.finished_at | timestamp_to_datetime if last_ok else "暂无" }}</b><svg class="i" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
-        <a class="row" href="#summary-tasks">最近失败<b{% if failure_pending %} style="color:var(--danger)"{% endif %}>{{ last_fail.started_at | timestamp_to_datetime if last_fail else "暂无" }}</b><svg class="i" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
+        <a class="row" href="#summary-tasks">最近失败<b{% if failed_tasks %} style="color:var(--danger)"{% endif %}>{{ last_fail.started_at | timestamp_to_datetime if last_fail else "暂无" }}</b><svg class="i" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
       </div>
 
       <div class="card-title" style="margin:18px 0 4px">待办事项{% if unread %}<a class="more" href="/alerts?read=unread">查看告警</a>{% endif %}</div>
@@ -235,13 +235,13 @@
         <span class="badge badge-warn">待摘要</span>
       </a>
       {% endif %}
-      {% if failure_pending %}
+      {% for t in failed_tasks %}
       <a class="todo" href="#summary-tasks">
-        <span><span class="t clip">摘要任务失败</span><span class="muted clip">{{ last_fail.started_at | timestamp_to_datetime }}{% if last_fail.error %} · {{ last_fail.error }}{% endif %}</span></span>
-        <span class="badge badge-bad">失败</span>
+        <span><span class="t clip">{{ "全局摘要" if t.scope == "global" else group_names.get(t.group_id, t.scope) }}没生成成功</span><span class="muted clip">{{ (t.finished_at or t.started_at) | timestamp_to_datetime }}{% if t.error %} · {{ t.error }}{% endif %}</span></span>
+        <span class="badge badge-bad">{{ TASK_STATUS_LABELS.get(t.status, t.status) }}</span>
       </a>
-      {% endif %}
-      {% if not recent_alerts and not unsummarized and not failure_pending %}<div class="todo muted">没有要处理的事</div>{% endif %}
+      {% endfor %}
+      {% if not recent_alerts and not unsummarized and not failed_tasks %}<div class="todo muted">没有要处理的事</div>{% endif %}
     </div>
     <a class="card help-card" href="/help">使用帮助<svg class="i" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
   </div>

@@ -27,13 +27,19 @@ class CSRFContextMiddleware(BaseHTTPMiddleware):
             ensure_session_days_loaded,
             get_csrf_token,
             get_session_max_age,
+            is_authenticated,
             set_csrf_cookie,
         )
         await ensure_session_days_loaded(request)
         token = get_csrf_token(request)
         request.state.csrf_token = token
-        if request.method == "GET" and not request.url.path.startswith(("/static/", "/api/")):
-            # The sidebar shows the unread-alert count on every page; templates render synchronously, so query it here.
+        if (
+            not request.url.path.startswith(("/static/", "/api/"))
+            and not request.headers.get("HX-Request")
+            and is_authenticated(request)
+        ):
+            # The sidebar shows the unread-alert count on full pages (GET and form POSTs that re-render a page);
+            # templates render synchronously, so query it here. HTMX partials never swap the sidebar.
             request.state.unread_alerts = await request.app.state.db.get_alert_count(is_read=False)
         response = await call_next(request)
         if request.url.path.startswith("/groups"):

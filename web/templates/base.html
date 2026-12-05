@@ -49,7 +49,7 @@
         }
 
         *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
-        html { scroll-behavior: smooth; }
+        html { scroll-behavior: smooth; scroll-padding-top: 80px; }
         body {
             font-family: var(--font-body);
             background: var(--bg-app);
@@ -365,7 +365,7 @@
         .dash { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 24px; align-items: start; }
         .hero { background: var(--hero); border: 0; }
         .hero-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
-        .hero-head h2 { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; margin-right: auto; }
+        .hero-head h1 { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; margin-right: auto; }
         .metrics { display: grid; grid-template-columns: repeat(3, 1fr); border-top: 1px solid rgb(0 0 0 / 7%); }
         .metrics > div { padding: 18px 0 4px; min-width: 0; }
         .metrics > div + div { padding-left: 24px; border-left: 1px solid rgb(0 0 0 / 7%); }
@@ -376,7 +376,7 @@
         .hero-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; margin-top: 14px; color: var(--text-secondary); font-size: 13px; }
         .bars { display: flex; align-items: flex-end; gap: 10px; height: 190px; padding-top: 10px;
                 background: repeating-linear-gradient(to top, var(--border) 0 1px, transparent 1px 47.5px); }
-        .bars div { flex: 1; min-height: 4px; border-radius: 8px 8px 4px 4px; background: var(--accent-pale); position: relative; }
+        .bars div { flex: 1; border-radius: 8px 8px 4px 4px; background: var(--accent-pale); position: relative; }
         .bars div.hot { background: var(--accent-2); }
         .bars div:hover::after {
             content: attr(data-tip); position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%);
@@ -401,11 +401,12 @@
         /* --- 动画：只在首屏播（body.intro 载入 1.5 秒后由脚本去掉），HTMX 之后换进来的内容不会重播 --- */
         @keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
         @keyframes grow { from { transform: scaleY(0); } to { transform: scaleY(1); } }
-        .intro .main > :not(.dash), .intro .dash > div > * { animation: rise .45s cubic-bezier(.2, .7, .2, 1) both; }
-        .intro .main > :nth-child(2), .intro .dash > div > :nth-child(2) { animation-delay: .06s; }
-        .intro .main > :nth-child(3), .intro .dash > div > :nth-child(3) { animation-delay: .12s; }
-        .intro .main > :nth-child(4), .intro .dash > div > :nth-child(4) { animation-delay: .18s; }
-        .intro .main > :nth-child(n+5), .intro .dash > div > :nth-child(n+5) { animation-delay: .24s; }
+        /* 入场单位：.main 的直接子元素；子元素里直接装着卡片的容器（设置页 form、统计页图表网格）改为逐张卡片；仪表盘按左右两栏各自的卡片 */
+        .intro :is(.main > :not(.dash, :has(> .card)), .main > :has(> .card) > *, .dash > div > *) { animation: rise .45s cubic-bezier(.2, .7, .2, 1) both; }
+        .intro :is(.main > *, .main > :has(> .card) > *, .dash > div > *):nth-child(2) { animation-delay: .06s; }
+        .intro :is(.main > *, .main > :has(> .card) > *, .dash > div > *):nth-child(3) { animation-delay: .12s; }
+        .intro :is(.main > *, .main > :has(> .card) > *, .dash > div > *):nth-child(4) { animation-delay: .18s; }
+        .intro :is(.main > *, .main > :has(> .card) > *, .dash > div > *):nth-child(n+5) { animation-delay: .24s; }
         .intro .bars div { transform-origin: bottom; animation: grow .6s cubic-bezier(.2, .7, .2, 1) both; }
         {% for n in range(14) %}.intro .bars div:nth-child({{ n + 1 }}) { animation-delay: {{ "%.2f"|format(0.15 + n * 0.03) }}s; }
         {% endfor %}
@@ -428,8 +429,9 @@
         @media (max-width: 1100px) { .dash { grid-template-columns: 1fr; } }
         @media (max-width: 860px) {
             .menu-btn { display: block; }
-            .sidebar { position: fixed; left: 0; top: 64px; z-index: 90; transform: translateX(-100%); transition: transform .2s; box-shadow: 0 10px 30px rgb(0 0 0 / 12%); }
-            body.nav-open .sidebar { transform: none; }
+            /* 收起时 visibility: hidden，键盘 Tab 不会进到看不见的导航里 */
+            .sidebar { position: fixed; left: 0; top: 64px; z-index: 90; transform: translateX(-100%); visibility: hidden; transition: transform .2s, visibility .2s; box-shadow: 0 10px 30px rgb(0 0 0 / 12%); }
+            body.nav-open .sidebar { transform: none; visibility: visible; }
             .main { padding: 20px 16px 40px; }
             .topbar { padding: 0 16px; }
             .top-chip.hide-sm { display: none; }
@@ -486,7 +488,7 @@
         ("系统", [("/settings", "icon-settings", "设置"), ("/help", "icon-help", "帮助")]),
     ] %}
     <header class="topbar">
-        <button class="menu-btn" onclick="document.body.classList.toggle('nav-open')" aria-label="菜单"><svg class="i" style="width:22px;height:22px" aria-hidden="true"><use href="#icon-menu"/></svg></button>
+        <button class="menu-btn" onclick="this.setAttribute('aria-expanded', document.body.classList.toggle('nav-open'))" aria-label="菜单" aria-expanded="false"><svg class="i" style="width:22px;height:22px" aria-hidden="true"><use href="#icon-menu"/></svg></button>
         <a href="/dashboard" class="brand"><span class="brand-mark"><svg aria-hidden="true"><use href="#icon-send"/></svg></span>tg-lurker</a>
         <span class="spacer"></span>
         <span class="top-chip hide-sm">{{ version or "dev" }}</span>
@@ -500,7 +502,7 @@
                 <div class="nav-group">
                     {% if label %}<div class="nav-label">{{ label }}</div>{% endif %}
                     {% for href, icon, name in items %}
-                    <a href="{{ href }}" class="{{ 'active' if path == href or path.startswith(href ~ '/') }}"><svg class="i" aria-hidden="true"><use href="#{{ icon }}"/></svg>{{ name }}{% if href == "/alerts" and unread_alerts %}<span class="count" title="未读告警">{{ unread_alerts }}</span>{% endif %}</a>
+                    <a href="{{ href }}" class="{{ 'active' if path == href or path.startswith(href ~ '/') }}"><svg class="i" aria-hidden="true"><use href="#{{ icon }}"/></svg>{{ name }}{% if href == "/alerts" %}<span class="count" id="nav-unread-alerts" title="未读告警"{% if not unread_alerts %} hidden{% endif %}>{{ unread_alerts }}</span>{% endif %}</a>
                     {% endfor %}
                 </div>
                 {% endfor %}

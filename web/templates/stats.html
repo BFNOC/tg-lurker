@@ -76,6 +76,8 @@
 </div>
 
 <script>
+// 系统开了「减少动态效果」时关掉图表动画
+const motion = !matchMedia('(prefers-reduced-motion: reduce)').matches;
 const charts = {
     daily: echarts.init(document.getElementById('daily-chart')),
     groups: echarts.init(document.getElementById('group-chart')),
@@ -114,6 +116,7 @@ async function fetchJson(url) {
 function emptyChart(chart, text) {
     const theme = chartTheme();
     chart.setOption({
+        animation: motion,
         title: {text, left: 'center', top: 'middle', textStyle: {color: theme.muted, fontSize: 14}},
         xAxis: {show: false},
         yAxis: {show: false},
@@ -130,6 +133,7 @@ function renderDaily(data) {
     const theme = chartTheme();
     const ordered = [...data].reverse();
     charts.daily.setOption({
+        animation: motion,
         color: [theme.accent],
         tooltip: {trigger: 'axis', formatter: params => `${escapeHtml(params[0].axisValue)}<br/>消息数: ${params[0].data}`},
         grid: baseGrid(),
@@ -165,6 +169,7 @@ function renderGroups(data) {
     if (!data.length) return emptyChart(charts.groups, '今日暂无消息');
     const theme = chartTheme();
     charts.groups.setOption({
+        animation: motion,
         color: [theme.success],
         tooltip: {trigger: 'axis', axisPointer: {type: 'shadow'}, formatter: params => `${escapeHtml(params[0].axisValue)}<br/>消息数: ${params[0].data}`},
         grid: baseGrid(),
@@ -194,6 +199,7 @@ function renderHourly(data) {
     if (!data.length) return emptyChart(charts.hourly, '暂无小时数据');
     const theme = chartTheme();
     charts.hourly.setOption({
+        animation: motion,
         color: [theme.accent],
         tooltip: {trigger: 'axis', axisPointer: {type: 'shadow'}, formatter: params => `${escapeHtml(params[0].axisValue)}:00<br/>消息数: ${params[0].data}`},
         grid: baseGrid(),
@@ -221,6 +227,7 @@ function renderSenders(data) {
     const theme = chartTheme();
     const ordered = [...data].reverse();
     charts.senders.setOption({
+        animation: motion,
         color: [theme.warning],
         tooltip: {trigger: 'axis', axisPointer: {type: 'shadow'}, formatter: params => `${escapeHtml(params[0].axisValue)}<br/>消息数: ${params[0].data}`},
         grid: {left: 20, right: 20, top: 28, bottom: 20, containLabel: true},

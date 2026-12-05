@@ -553,8 +553,12 @@ async def mark_alert_read(request: Request, alert_id: int):
     csrf_err = await _require_csrf(request)
     if csrf_err:
         return csrf_err
-    await request.app.state.db.mark_alert_read(alert_id)
-    return HTMLResponse("<span class='alert-read-badge'>已读</span>")
+    db = request.app.state.db
+    await db.mark_alert_read(alert_id)
+    # Out-of-band swap keeps the sidebar unread badge (base.html #nav-unread-alerts) in step with the row.
+    unread = await db.get_alert_count(is_read=False)
+    badge = f'<span class="count" id="nav-unread-alerts" title="未读告警" hx-swap-oob="true"{"" if unread else " hidden"}>{unread}</span>'
+    return HTMLResponse("<span class='alert-read-badge'>已读</span>" + badge)
 
 
 @router.post("/alerts/read-all")
@@ -1150,12 +1154,14 @@ async def _message_trend(db, today: str) -> list[dict]:
     end = date.fromisoformat(today)
     days = [(end - timedelta(days=i)).isoformat() for i in range(TREND_DAYS - 1, -1, -1)]
     raw = await db.get_daily_message_counts(days[0])
-    recorded = {r["biz_date"]: r["total"] for r in await db.get_historical_daily_counts(limit=TREND_DAYS)}
-    # ponytail: max() undercounts a purged day that still holds unsummarized leftovers; exact needs per-group merge.
+    recorded = await db.get_daily_summary_message_counts(days[0])
+    # ponytail: max() undercounts a purged day that still holds unsummarized leftovers, and inherits the stats
+    # page's overcount when one group has both a daily and an HH:00 summary for the same day; exact needs a
+    # per-group merge.
     counts = [max(raw.get(d, 0), recorded.get(d, 0)) for d in days]
     top = max(counts) or 1
     return [
-        {"day": d[5:], "n": n, "h": max(3, round(n / top * 100)), "hot": i >= TREND_DAYS - 4}
+        {"day": d[5:], "n": n, "h": max(3, round(n / top * 100)) if n else 0, "hot": i >= TREND_DAYS - 4}
         for i, (d, n) in enumerate(zip(days, counts))
     ]
 
@@ -1184,11 +1190,10 @@ async def dashboard(request: Request):
     scheduler = request.app.state.scheduler
     next_runs = scheduler.next_run_times() if scheduler is not None else {}
 
-    task_overview = await db.get_summary_task_overview()
-    last_ok, last_fail = task_overview["last_success"], task_overview["last_failure"]
     return templates.TemplateResponse(request, "dashboard.html", {
-        "task_overview": task_overview,
-        "failure_pending": bool(last_fail and (not last_ok or last_fail["id"] > last_ok["id"])),
+        "task_overview": await db.get_summary_task_overview(),
+        "failed_tasks": await db.get_failed_summary_scopes(),
+        "group_names": {g["group_id"]: g["group_name"] for g in groups},
         "trend": await _message_trend(db, biz_date),
         "recent_alerts": await db.get_alerts(limit=3, is_read=False),
         "recent_tasks": await db.get_recent_summary_tasks(limit=8),
@@ -1609,7 +1614,7 @@ async def _favorite_card_html_inner(
                 <button class="btn btn-sm" onclick="saveNote({summary_id})">保存</button><span class="fav-note-char-count"></span></div></div></div>"""
 
     return HTMLResponse(
-        f"""<div class="summary-item animate-fade-in{fav_class}" data-summary-item-id="{summary_id}">
+        f"""<div class="summary-item{fav_class}" data-summary-item-id="{summary_id}">
             <div class="summary-header">
                 <div class="summary-period-title">
                     {html_escape(period_label)} {badge}
