@@ -16,7 +16,7 @@
 </div>
 
 {% if tab == 'blocked' %}
-<div class="card animate-fade-in">
+<div class="card">
     {% if blocked %}
     <div class="msg-list">
         {% for b in blocked %}
@@ -47,7 +47,7 @@
 </div>
 
 {% else %}
-<div class="card animate-fade-in">
+<div class="card">
     <form method="get" action="/messages" class="form-row" style="margin-bottom:16px;">
         <div class="form-group" style="margin-bottom:0;flex:1;">
             <label>日期</label>

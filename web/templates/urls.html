@@ -17,7 +17,7 @@
     </a>
 </div>
 
-<div class="url-stats animate-fade-in">
+<div class="url-stats">
     <div class="url-stat">
         <span>当前结果</span>
         <strong>{{ total }}</strong>
@@ -35,7 +35,7 @@
     </div>
 </div>
 
-<div class="url-domain-filter animate-fade-in" style="animation-delay: 0.03s;">
+<div class="url-domain-filter">
     <div class="url-domain-label">常用域名</div>
     <div class="url-domain-tabs" aria-label="常用域名筛选">
         <a href="/urls?q={{ q|urlencode }}&source_type={{ source_type }}&domain=all"
@@ -52,7 +52,7 @@
     </div>
 </div>
 
-<div class="card animate-fade-in" style="animation-delay: 0.05s;">
+<div class="card">
     <form method="get" action="/urls" class="url-filter">
         <input type="hidden" name="domain" value="{{ selected_domain }}">
         <div class="form-group">
@@ -71,7 +71,7 @@
     </form>
 </div>
 
-<div class="card animate-fade-in" style="animation-delay: 0.1s;">
+<div class="card">
     {% if entries %}
     <div class="url-list">
         {% for e in entries %}

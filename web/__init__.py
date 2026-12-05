@@ -32,6 +32,9 @@ class CSRFContextMiddleware(BaseHTTPMiddleware):
         await ensure_session_days_loaded(request)
         token = get_csrf_token(request)
         request.state.csrf_token = token
+        if request.method == "GET" and not request.url.path.startswith(("/static/", "/api/")):
+            # The sidebar shows the unread-alert count on every page; templates render synchronously, so query it here.
+            request.state.unread_alerts = await request.app.state.db.get_alert_count(is_read=False)
         response = await call_next(request)
         if request.url.path.startswith("/groups"):
             # Group pages and the export carry private invite links: keep them out of browser/proxy caches.

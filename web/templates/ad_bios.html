@@ -8,7 +8,7 @@
     </div>
 </div>
 
-<div class="bio-stats animate-fade-in">
+<div class="bio-stats">
     <div class="bio-stat">
         <span>候选账号</span>
         <strong>{{ total }}</strong>
@@ -27,7 +27,7 @@
     </div>
 </div>
 
-<div class="card animate-fade-in" style="animation-delay: 0.05s;">
+<div class="card">
     <form method="get" action="/ad-bios" class="bio-filter">
         <div class="form-group">
             <label for="q">搜索</label>
@@ -57,7 +57,7 @@
     </form>
 </div>
 
-<div class="card animate-fade-in" style="animation-delay: 0.1s;">
+<div class="card">
     {% if entries %}
     <div class="bio-list">
         {% for e in entries %}

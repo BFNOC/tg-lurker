@@ -61,7 +61,7 @@
     </a>
 </div>
 
-<div class="card animate-fade-in">
+<div class="card">
     <form method="get" action="/summaries" class="form-row" style="margin-bottom:24px;">
         <div class="form-group" style="margin-bottom:0;flex:1;">
             <label for="date-select">选择日期</label>
@@ -89,7 +89,7 @@
             <span>{{ s.group_name }}</span>
         </div>
         {% endif %}
-        <div class="summary-item animate-fade-in {% if s.is_favorite %}favorited{% endif %}" style="animation-delay: {{ loop.index0 * 0.1 }}s;" data-summary-item-id="{{ s.id }}">
+        <div class="summary-item {% if s.is_favorite %}favorited{% endif %}" data-summary-item-id="{{ s.id }}">
             <div class="summary-header">
                 <div class="summary-period-title">
                     {{ s.biz_period_label }}

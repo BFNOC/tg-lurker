@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import zipfile
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -1138,6 +1138,28 @@ async def urls_page(request: Request):
     })
 
 
+TREND_DAYS = 14
+
+
+async def _message_trend(db, today: str) -> list[dict]:
+    """Daily message counts for the last TREND_DAYS business dates, oldest first, for the dashboard bar chart.
+
+    Raw messages are purged summary_retention_days after summarizing, so older days fall back to the
+    message counts recorded on their auto summaries (same source as the stats page daily trend).
+    """
+    end = date.fromisoformat(today)
+    days = [(end - timedelta(days=i)).isoformat() for i in range(TREND_DAYS - 1, -1, -1)]
+    raw = await db.get_daily_message_counts(days[0])
+    recorded = {r["biz_date"]: r["total"] for r in await db.get_historical_daily_counts(limit=TREND_DAYS)}
+    # ponytail: max() undercounts a purged day that still holds unsummarized leftovers; exact needs per-group merge.
+    counts = [max(raw.get(d, 0), recorded.get(d, 0)) for d in days]
+    top = max(counts) or 1
+    return [
+        {"day": d[5:], "n": n, "h": max(3, round(n / top * 100)), "hot": i >= TREND_DAYS - 4}
+        for i, (d, n) in enumerate(zip(days, counts))
+    ]
+
+
 @router.get("/dashboard")
 async def dashboard(request: Request):
     """Renders the main dashboard with today's stats and group overview."""
@@ -1162,8 +1184,13 @@ async def dashboard(request: Request):
     scheduler = request.app.state.scheduler
     next_runs = scheduler.next_run_times() if scheduler is not None else {}
 
+    task_overview = await db.get_summary_task_overview()
+    last_ok, last_fail = task_overview["last_success"], task_overview["last_failure"]
     return templates.TemplateResponse(request, "dashboard.html", {
-        "task_overview": await db.get_summary_task_overview(),
+        "task_overview": task_overview,
+        "failure_pending": bool(last_fail and (not last_ok or last_fail["id"] > last_ok["id"])),
+        "trend": await _message_trend(db, biz_date),
+        "recent_alerts": await db.get_alerts(limit=3, is_read=False),
         "recent_tasks": await db.get_recent_summary_tasks(limit=8),
         "next_global_run": next_runs.get("summary:global"),
         "connected": bot.is_connected if bot else False,

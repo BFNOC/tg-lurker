@@ -15,7 +15,7 @@
     {% endif %}
 </div>
 
-<div class="alert-filters animate-fade-in">
+<div class="alert-filters">
     <div class="alert-read-tabs" aria-label="已读筛选">
         <a href="/alerts?read=all{{ group_qs }}" class="{% if read_filter == 'all' %}active{% endif %}">全部</a>
         <a href="/alerts?read=unread{{ group_qs }}" class="{% if read_filter == 'unread' %}active{% endif %}">
@@ -35,7 +35,7 @@
 </div>
 
 {% if alerts %}
-<div class="card animate-fade-in">
+<div class="card">
     {% for a in alerts %}
     <div class="alert-item{% if not a.is_read %} alert-unread{% endif %}">
         <div class="alert-header">
@@ -75,7 +75,7 @@
     {% endif %}
 </div>
 {% else %}
-<div class="card animate-fade-in">
+<div class="card">
     <div class="empty-state">
         <svg aria-hidden="true" role="img"><use href="#icon-alert"></use></svg>
         <h3>暂无告警记录</h3>

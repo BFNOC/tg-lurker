@@ -9,9 +9,9 @@
         margin-top: 12px;
     }
     .chip {
-        padding: 8px 16px;
-        border-radius: var(--radius-sm);
-        border: 2px solid var(--border);
+        padding: 7px 16px;
+        border-radius: 999px;
+        border: 1px solid var(--border-hover);
         background: var(--bg-raised);
         color: var(--text-secondary);
         font-size: 14px;
@@ -29,7 +29,6 @@
         background: var(--accent);
         border-color: var(--accent);
         color: #fff;
-        box-shadow: 0 4px 12px oklch(0.55 0.14 35 / 0.2);
     }
     .chip.selected:hover {
         background: var(--accent-hover);
@@ -52,7 +51,6 @@
     }
     .btn-link:hover {
         color: var(--accent-hover);
-        text-decoration: underline;
     }
     .unsummarized-card-header {
         display: flex;
@@ -73,8 +71,8 @@
         min-height: 36px;
         padding: 4px 6px 4px 12px;
         border-radius: 100px;
-        background: var(--border);
-        color: var(--text-muted);
+        background: var(--surface-2);
+        color: var(--text-secondary);
         font-size: 13px;
         font-weight: 700;
     }
@@ -92,7 +90,6 @@
         display: inline-flex;
         margin-bottom: 12px;
         padding: 6px 10px;
-        border: 1px solid var(--success);
         border-radius: var(--radius-sm);
         background: var(--success-bg);
         color: var(--success);
@@ -107,119 +104,147 @@
     }
 </style>
 
-<div class="page-header">
-    <div>
-        <h1>仪表盘</h1>
-        <p>欢迎回来，这是您的实时运行状态</p>
+{% set unread = request.state.unread_alerts|default(0) %}
+{% set last_ok = task_overview.last_success %}
+{% set last_fail = task_overview.last_failure %}
+<div class="dash">
+  <div>
+    <div class="card hero">
+      <div class="hero-head">
+        <h2>今日概况</h2>
+        <a class="btn" href="#manual-summary">手动摘要<svg class="i" aria-hidden="true"><use href="#icon-chev"/></svg></a>
+      </div>
+      <div class="metrics">
+        <div><span class="k">今日消息</span><a class="v" href="/messages">{{ msg_count }}</a><span class="s">{{ biz_date }}</span></div>
+        <div><span class="k">监控群组</span><a class="v" href="/groups">{{ group_count }}</a><span class="s">已启用监控的群</span></div>
+        <div><span class="k">上次摘要</span><span class="v sm">{{ last_summary or "今天还没有" }}</span><span class="s">今天最近一次生成</span></div>
+      </div>
+      <div class="hero-foot">
+        <span><span class="status-dot {{ 'online' if connected else 'offline' }}" aria-hidden="true"></span>&nbsp; 机器人{{ "在线" if connected else "离线" }}</span>
+        <span>下次全局摘要 {{ next_global_run | timestamp_to_datetime if next_global_run else "未排程" }}</span>
+      </div>
     </div>
-</div>
 
-<div class="card animate-fade-in">
-    <div class="stat-grid">
-        <div class="stat-item">
-            <div class="stat-value">
-                <span class="status-dot {% if connected %}online{% else %}offline{% endif %}" aria-hidden="true"></span>
-                {% if connected %}在线{% else %}离线{% endif %}
-            </div>
-            <div class="stat-label">机器人状态</div>
-        </div>
-        <div class="stat-item">
-            <div class="stat-value">
-                <svg style="width:24px;height:24px;color:var(--accent);" aria-hidden="true" role="img"><use href="#icon-summaries"></use></svg>
-                {{ msg_count }}
-            </div>
-            <div class="stat-label">今日消息</div>
-        </div>
-        <div class="stat-item">
-            <div class="stat-value">
-                <svg style="width:24px;height:24px;color:var(--accent);" aria-hidden="true" role="img"><use href="#icon-groups"></use></svg>
-                {{ group_count }}
-            </div>
-            <div class="stat-label">监控群组</div>
-        </div>
-        <div class="stat-item">
-            <div class="stat-value small-text">
-                {{ last_summary or "暂无数据" }}
-            </div>
-            <div class="stat-label">上次摘要</div>
-        </div>
+    <div class="card">
+      <div class="card-title"><svg aria-hidden="true"><use href="#icon-pulse"></use></svg>近 {{ trend|length }} 天消息数<span class="more muted" style="font-weight:400;font-size:13px">原始消息已清理的日子按摘要记下的条数</span></div>
+      <div class="bars">{% for d in trend %}<div class="{{ 'hot' if d.hot }}" style="height:{{ d.h }}%" data-tip="{{ d.day }} · {{ d.n }} 条"></div>{% endfor %}</div>
+      <div class="bars-axis"><span>{{ trend[0].day }}</span><span>今天</span></div>
     </div>
-</div>
 
-{% include "_summary_status_card.html" %}
+    {% include "_unsummarized_card.html" %}
 
-{% include "_unsummarized_card.html" %}
+    {% include "_summary_status_card.html" %}
 
-<div class="card animate-fade-in" style="animation-delay: 0.1s;">
-    <div class="card-title">
-        <svg aria-hidden="true" role="img"><use href="#icon-summaries"></use></svg>
-        手动摘要
-    </div>
-    <p style="margin-bottom:16px;font-size:15px;color:var(--text-secondary);">
-        生成消息摘要。可选择日期和特定群组。
-    </p>
-
-    <form hx-post="/summary/trigger" hx-target="#summary-result" hx-indicator="#summary-spinner"
-          hx-on::before-request="this.querySelector('.btn').disabled=true; document.getElementById('summary-progress').style.display='flex';"
-          hx-on::after-request="this.querySelector('.btn').disabled=false; document.getElementById('summary-progress').style.display='none';">
-        <div class="form-group">
-            <label>目标日期</label>
-            <select name="biz_date">
-                <option value="{{ biz_date }}">今天 ({{ biz_date }})</option>
-                {% for u in unsummarized %}
-                {% if u.biz_date != biz_date %}
-                <option value="{{ u.biz_date }}">{{ u.biz_date }} ({{ u.msg_count }}条未摘要)</option>
-                {% endif %}
-                {% endfor %}
-            </select>
+    <div class="card" id="manual-summary">
+        <div class="card-title">
+            <svg aria-hidden="true" role="img"><use href="#icon-summaries"></use></svg>
+            手动摘要
         </div>
-        <div class="form-group">
-            <div style="display:flex; justify-content:space-between; align-items:flex-end; margin-bottom: 8px;">
-                <label style="margin-bottom:0;">选择群组（可多选，留空=全部）</label>
-                <div class="chip-actions">
-                    <button type="button" class="btn-link" onclick="selectAllGroups()">全选</button>
-                    <span style="color:var(--border); font-size:12px;">|</span>
-                    <button type="button" class="btn-link" onclick="clearAllGroups()">清除</button>
+        <p style="margin-bottom:16px;font-size:15px;color:var(--text-secondary);">
+            生成消息摘要。可选择日期和特定群组。
+        </p>
+
+        <form hx-post="/summary/trigger" hx-target="#summary-result" hx-indicator="#summary-spinner"
+              hx-on::before-request="this.querySelector('.btn').disabled=true; document.getElementById('summary-progress').style.display='flex';"
+              hx-on::after-request="this.querySelector('.btn').disabled=false; document.getElementById('summary-progress').style.display='none';">
+            <div class="form-group">
+                <label>目标日期</label>
+                <select name="biz_date">
+                    <option value="{{ biz_date }}">今天 ({{ biz_date }})</option>
+                    {% for u in unsummarized %}
+                    {% if u.biz_date != biz_date %}
+                    <option value="{{ u.biz_date }}">{{ u.biz_date }} ({{ u.msg_count }}条未摘要)</option>
+                    {% endif %}
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="form-group">
+                <div style="display:flex; justify-content:space-between; align-items:flex-end; margin-bottom: 8px;">
+                    <label style="margin-bottom:0;">选择群组（可多选，留空=全部）</label>
+                    <div class="chip-actions">
+                        <button type="button" class="btn-link" onclick="selectAllGroups()">全选</button>
+                        <span style="color:var(--border); font-size:12px;">|</span>
+                        <button type="button" class="btn-link" onclick="clearAllGroups()">清除</button>
+                    </div>
                 </div>
-            </div>
 
-            <div class="chip-container" role="listbox" aria-label="群组选择" aria-multiselectable="true">
-                {% for g in groups %}
-                <div class="chip"
-                     data-id="{{ g.group_id }}"
-                     onclick="toggleGroupChip(this, '{{ g.group_id }}')"
-                     onkeydown="if(event.key === ' ' || event.key === 'Enter') { event.preventDefault(); toggleGroupChip(this, '{{ g.group_id }}'); }"
-                     role="option"
-                     aria-selected="false"
-                     tabindex="0">
-                    {{ g.group_name }}
+                <div class="chip-container" role="listbox" aria-label="群组选择" aria-multiselectable="true">
+                    {% for g in groups %}
+                    <div class="chip"
+                         data-id="{{ g.group_id }}"
+                         onclick="toggleGroupChip(this, '{{ g.group_id }}')"
+                         onkeydown="if(event.key === ' ' || event.key === 'Enter') { event.preventDefault(); toggleGroupChip(this, '{{ g.group_id }}'); }"
+                         role="option"
+                         aria-selected="false"
+                         tabindex="0">
+                        {{ g.group_name }}
+                    </div>
+                    {% endfor %}
                 </div>
-                {% endfor %}
+                <div id="hidden-group-inputs"></div>
             </div>
-            <div id="hidden-group-inputs"></div>
-        </div>
 
-        <button type="submit" class="btn">
-            <span class="btn-text">立即生成</span>
-            <div id="summary-spinner" class="htmx-indicator">
-                <div class="spinner"></div>
-                <span>生成中...</span>
+            <button type="submit" class="btn">
+                <span class="btn-text">立即生成</span>
+                <div id="summary-spinner" class="htmx-indicator">
+                    <div class="spinner"></div>
+                    <span>生成中...</span>
+                </div>
+            </button>
+
+            <button type="submit" class="btn btn-ghost" style="margin-left:12px;"
+                    hx-post="/summary/debug-curl" hx-target="#summary-result"
+                    onclick="event.preventDefault(); htmx.ajax('POST', '/summary/debug-curl', {target:'#summary-result', source:this.closest('form')});">
+                显示 curl
+            </button>
+
+            <div id="summary-progress" style="display:none; align-items:center; gap:10px; margin-top:16px; padding:14px 18px; background:var(--accent-light); border-radius:var(--radius-sm); font-size:14px; font-weight:600; color:var(--accent);">
+                <div class="spinner" style="border-color:var(--accent-pale); border-top-color:var(--accent);"></div>
+                <span>正在调用 LLM 生成摘要，请稍候（通常需要 10-30 秒）...</span>
             </div>
-        </button>
+        </form>
 
-        <button type="submit" class="btn btn-ghost" style="margin-left:12px;"
-                hx-post="/summary/debug-curl" hx-target="#summary-result"
-                onclick="event.preventDefault(); htmx.ajax('POST', '/summary/debug-curl', {target:'#summary-result', source:this.closest('form')});">
-            显示 curl
-        </button>
+        <div id="summary-result" style="margin-top:20px;"></div>
+    </div>
+  </div>
 
-        <div id="summary-progress" style="display:none; align-items:center; gap:10px; margin-top:16px; padding:14px 18px; background:var(--accent-light); border:1px solid var(--accent); border-radius:var(--radius-sm); font-size:14px; font-weight:600; color:var(--accent);">
-            <div class="spinner" style="border-color:var(--accent-light); border-top-color:var(--accent);"></div>
-            <span>正在调用 LLM 生成摘要，请稍候（通常需要 10-30 秒）...</span>
-        </div>
-    </form>
+  <div>
+    <div class="card">
+      <div class="card-title">运行摘要</div>
+      <div class="rows">
+        <div class="row">机器人<b><span class="status-dot {{ 'online' if connected else 'offline' }}" aria-hidden="true"></span>&nbsp; {{ "在线" if connected else "离线" }}</b><span class="gap"></span></div>
+        <a class="row" href="/groups">监控群组<b>{{ group_count }}</b><svg class="i" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
+        <a class="row" href="/settings">下次全局摘要<b>{{ next_global_run | timestamp_to_datetime if next_global_run else "未排程" }}</b><svg class="i" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
+        <a class="row" href="/summaries">最近成功<b>{{ last_ok.finished_at | timestamp_to_datetime if last_ok else "暂无" }}</b><svg class="i" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
+        <a class="row" href="#summary-tasks">最近失败<b{% if failure_pending %} style="color:var(--danger)"{% endif %}>{{ last_fail.started_at | timestamp_to_datetime if last_fail else "暂无" }}</b><svg class="i" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
+      </div>
 
-    <div id="summary-result" style="margin-top:20px;"></div>
+      <div class="card-title" style="margin:18px 0 4px">待办事项{% if unread %}<a class="more" href="/alerts?read=unread">查看告警</a>{% endif %}</div>
+      {% for a in recent_alerts %}
+      <a class="todo" href="/alerts?read=unread">
+        <span><span class="t clip">{{ a.group_name }}</span><span class="muted clip">{{ a.keywords }} · {{ a.created_at | timestamp_to_datetime }}</span></span>
+        <span class="badge badge-bad">未读告警</span>
+      </a>
+      {% endfor %}
+      {% if unread > recent_alerts|length %}
+      <a class="todo muted" href="/alerts?read=unread">还有 {{ unread - recent_alerts|length }} 条未读告警</a>
+      {% endif %}
+      {% if unsummarized %}
+      <a class="todo" href="#unsummarized-card">
+        <span><span class="t clip">{{ unsummarized|length }} 天的消息没出摘要</span><span class="muted clip">{{ unsummarized|map(attribute="biz_date")|join("、") }}</span></span>
+        <span class="badge badge-warn">待摘要</span>
+      </a>
+      {% endif %}
+      {% if failure_pending %}
+      <a class="todo" href="#summary-tasks">
+        <span><span class="t clip">摘要任务失败</span><span class="muted clip">{{ last_fail.started_at | timestamp_to_datetime }}{% if last_fail.error %} · {{ last_fail.error }}{% endif %}</span></span>
+        <span class="badge badge-bad">失败</span>
+      </a>
+      {% endif %}
+      {% if not recent_alerts and not unsummarized and not failure_pending %}<div class="todo muted">没有要处理的事</div>{% endif %}
+    </div>
+    <a class="card help-card" href="/help">使用帮助<svg class="i" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
+  </div>
 </div>
 
 <script>

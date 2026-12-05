@@ -8,7 +8,7 @@
     </div>
 </div>
 
-<div class="card animate-fade-in">
+<div class="card">
     <form hx-post="/qa" hx-target="#qa-output" hx-indicator="#qa-spinner" class="qa-form"
           hx-on::before-request="this.querySelector('button').disabled=true"
           hx-on::after-request="this.querySelector('button').disabled=false">
@@ -40,7 +40,7 @@
     </form>
 </div>
 
-<div class="card animate-fade-in" id="qa-output" style="animation-delay: 0.05s;">
+<div class="card" id="qa-output">
     <p style="font-size:13px;color:var(--text-muted);">回答只依据检索到的消息；检索不到相关消息时不会生成回答。</p>
 </div>
 

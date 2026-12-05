@@ -25,10 +25,10 @@
     </a>
 </div>
 
-<div class="card animate-fade-in">
+<div class="card">
     {% if favorites %}
         {% for fav in favorites %}
-        <div class="summary-item animate-fade-in favorited" style="animation-delay: {{ loop.index0 * 0.1 }}s;" data-summary-item-id="{{ fav.summary_id or '' }}">
+        <div class="summary-item favorited" data-summary-item-id="{{ fav.summary_id or '' }}">
             <div class="summary-header">
                 <div class="summary-group-name">
                     <svg style="width:18px;height:18px;vertical-align:middle;margin-right:6px;color:var(--accent);" aria-hidden="true" role="img"><use href="#icon-groups"></use></svg>

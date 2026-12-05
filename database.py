@@ -1347,6 +1347,14 @@ class Database:
         rows = await cursor.fetchall()
         return [{"biz_date": r[0], "total": r[1] or 0} for r in rows]
 
+    async def get_daily_message_counts(self, since_date: str) -> dict[str, int]:
+        """Counts raw messages per business date on or after since_date."""
+        cursor = await self.conn.execute(
+            "SELECT biz_date, COUNT(*) FROM messages WHERE biz_date >= ? GROUP BY biz_date",
+            (since_date,),
+        )
+        return {r[0]: r[1] for r in await cursor.fetchall()}
+
     async def get_summary(self, summary_id: int) -> dict | None:
         """Returns one summary row with favorite metadata but without context messages."""
         cursor = await self.conn.execute(

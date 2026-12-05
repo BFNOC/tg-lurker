@@ -9,13 +9,13 @@
 </div>
 
 {% if saved %}
-<div class="alert alert-success animate-fade-in" role="alert">
+<div class="alert alert-success" role="alert">
     <svg style="width:18px;height:18px;" aria-hidden="true" role="img"><use href="#icon-check"></use></svg>
     设置已成功保存
 </div>
 {% endif %}
 
-<form method="post" action="/settings" class="animate-fade-in" style="animation-delay: 0.1s;">
+<form method="post" action="/settings">
     <div class="card">
         <div class="card-title">
             <svg aria-hidden="true" role="img"><use href="#icon-dashboard"></use></svg>
@@ -95,7 +95,7 @@
         </div>
     </div>
 
-    <div class="card animate-fade-in" style="animation-delay: 0.2s;">
+    <div class="card">
         <div class="card-title">
             <svg style="width:20px;height:20px;" aria-hidden="true" role="img"><use href="#icon-settings"></use></svg>
             LLM 上游与自动切换
@@ -150,7 +150,7 @@
         <button type="button" id="add-llm-provider" class="btn btn-sm btn-ghost">添加备用上游</button>
     </div>
 
-    <div class="card animate-fade-in" style="animation-delay: 0.3s;">
+    <div class="card">
         <div class="card-title">
             <svg style="width:20px;height:20px;" aria-hidden="true" role="img"><use href="#icon-alert"></use></svg>
             广告过滤
@@ -166,7 +166,7 @@
         </div>
     </div>
 
-    <div class="card animate-fade-in" style="animation-delay: 0.35s;">
+    <div class="card">
         <div class="card-title">
             <svg style="width:20px;height:20px;" aria-hidden="true" role="img"><use href="#icon-alert"></use></svg>
             实时告警
@@ -187,7 +187,7 @@
         </div>
     </div>
 
-    <div class="card animate-fade-in" style="animation-delay: 0.4s;">
+    <div class="card">
         <div class="card-title">
             <svg style="width:20px;height:20px;" aria-hidden="true" role="img"><use href="#icon-summaries"></use></svg>
             Prompt 配置
