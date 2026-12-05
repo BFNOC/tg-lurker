@@ -564,12 +564,13 @@ class Summarizer:
         retention = int(retention_str)
         cutoff = datetime.now(self._tz) - timedelta(days=retention)
         cutoff_date = cutoff.strftime("%Y-%m-%d")
-        deleted = await self._db.delete_expired_messages(cutoff_date)
+        cutoff_ts = int(cutoff.timestamp())
+        deleted = await self._db.delete_expired_messages(cutoff_date, cutoff_ts)
         if deleted:
-            logger.info(f"Cleaned {deleted} expired summarized messages before {cutoff_date}")
-        deleted = await self._db.delete_expired_summaries(cutoff_date)
+            logger.info(f"Cleaned {deleted} expired summarized messages before {cutoff_date}, summary created before {cutoff.isoformat()}")
+        deleted = await self._db.delete_expired_summaries(cutoff_date, cutoff_ts)
         if deleted:
-            logger.info(f"Cleaned {deleted} expired summaries before {cutoff_date}")
+            logger.info(f"Cleaned {deleted} expired summaries before {cutoff_date}, created before {cutoff.isoformat()}")
 
         max_rows = int(await self._db.get_setting("context_max_rows", "50000"))
         cleaned = await self._db.cleanup_lru_contexts(max_rows)

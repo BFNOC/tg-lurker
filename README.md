@@ -107,7 +107,7 @@ python main.py
 | `LLM_PROVIDERS` | 否 | - | 多上游 JSON 配置；存在时可不再设置单组 LLM 变量 |
 | `LLM_PROXY_URL` | 否 | - | LLM 调用代理 |
 | `SUMMARY_CRON` | 否 | `0 22 * * *` | 摘要时间（Asia/Shanghai） |
-| `SUMMARY_RETENTION_DAYS` | 否 | `7` | 摘要和已摘要原始消息保留天数；未摘要消息不自动删除 |
+| `SUMMARY_RETENTION_DAYS` | 否 | `7` | 摘要和已摘要原始消息保留天数，从摘要生成时算；未摘要消息不自动删除 |
 | `DB_PATH` | 否 | `./data/messages.db` | SQLite 路径 |
 | `SESSION_PATH` | 否 | `./data/lurker.session` | Session 路径 |
 | `PROXY_TYPE` | 否 | - | Telegram 代理类型（socks5/http） |
@@ -219,7 +219,8 @@ docker compose run --rm -T tg-lurker python rejoin_export.py data/rejoin-list.cs
 
 ## 消息保留与搜索
 
-- 原始消息在摘要后继续保留，超过「数据保留天数」（`SUMMARY_RETENTION_DAYS`，默认 7 天）且该群该日已有自动摘要时才删除；想搜索更久的历史，调大这个值
+- 原始消息在摘要后继续保留，该群该日的摘要（定时或手动都算）生成满「数据保留天数」（`SUMMARY_RETENTION_DAYS`，默认 7 天）后，删除这份摘要覆盖到的消息；摘要本身同时删除，收藏的除外；想搜索更久的历史，调大这个值
+- 补跑旧日期的手动摘要后，摘要和原始消息再保留「数据保留天数」，不会当场删掉；仪表盘「有未摘要的历史消息」只再列出没补过的群，全部补完的日期不再出现，点删除也只删没补过的群
 - 首次升级时会为已有消息建立全文索引，之后由触发器自动同步
 - 少于 3 个字的关键词（如「减半」）使用逐条匹配；SQLite 低于 3.34 不支持 trigram 时全部退回逐条匹配
 - 历史问答会调用两次 LLM：先提取检索关键词，再依据检索到的最多 30 条消息作答；检索不到消息时不生成回答

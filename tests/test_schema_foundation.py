@@ -126,10 +126,11 @@ def test_new_columns_and_summary_tasks_have_safe_defaults(tmp_path):
     asyncio.run(run())
 
 
-def test_retention_keeps_recent_and_unsummarized_messages(tmp_path):
+def test_retention_counts_from_summary_creation_for_auto_and_manual(tmp_path):
     db_path = str(tmp_path / "t.db")
     tz = ZoneInfo("Asia/Shanghai")
-    old = (datetime.now(tz) - timedelta(days=30)).strftime("%Y-%m-%d")
+    old_dt = datetime.now(tz) - timedelta(days=30)
+    old = old_dt.strftime("%Y-%m-%d")
     recent = datetime.now(tz).strftime("%Y-%m-%d")
 
     async def run():
@@ -141,17 +142,30 @@ def test_retention_keeps_recent_and_unsummarized_messages(tmp_path):
             await _insert(db, 3, "旧的仅手动摘要", biz_date=old, group_id=-300)
             await _insert(db, 4, "新的已摘要", biz_date=recent)
             await _insert(db, 5, "旧的摘要之后到达", biz_date=old)
+            await _insert(db, 6, "旧日期刚补跑手动摘要", biz_date=old, group_id=-400)
             covered = 1_800_000_000 + 1
-            await db.insert_summary(old, -100, "群", 1, "s", biz_period="daily", covered_until=covered)
-            await db.insert_summary(old, -300, "群", 1, "s", biz_period="manual_10:00:00", covered_until=covered + 10)
-            await db.insert_summary(recent, -100, "群", 1, "s", biz_period="daily", covered_until=covered + 10)
+            auto_old = await db.insert_summary(old, -100, "群", 1, "s", biz_period="daily", covered_until=covered)
+            manual_old = await db.insert_summary(
+                old, -300, "群", 1, "s", biz_period="manual_10:00:00", covered_until=covered + 10
+            )
+            backfill = await db.insert_summary(
+                old, -400, "群", 1, "s", biz_period="manual_11:00:00", covered_until=covered + 10
+            )
+            recent_id = await db.insert_summary(recent, -100, "群", 1, "s", biz_period="daily", covered_until=covered + 10)
+            await db.conn.execute(
+                "UPDATE summaries SET created_at = ? WHERE id IN (?, ?)",
+                (int(old_dt.timestamp()), auto_old, manual_old),
+            )
+            await db.conn.commit()
 
             summarizer = Summarizer(_config(db_path), db)
             await summarizer._cleanup_expired()
 
             cursor = await db.conn.execute("SELECT message_id FROM messages ORDER BY message_id")
-            assert [r[0] for r in await cursor.fetchall()] == [2, 3, 4, 5]
+            assert [r[0] for r in await cursor.fetchall()] == [2, 4, 5, 6]
             assert await _fts_ids(db, '"已摘要"') == [4]
+            cursor = await db.conn.execute("SELECT id FROM summaries ORDER BY id")
+            assert [r[0] for r in await cursor.fetchall()] == [backfill, recent_id]
         finally:
             await db.close()
 

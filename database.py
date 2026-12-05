@@ -1062,9 +1062,11 @@ class Database:
         row = await cursor.fetchone()
         return row[0] if row else 0
 
-    async def delete_expired_messages(self, cutoff_date: str) -> int:
-        """Deletes messages before cutoff_date covered by an auto summary of the same group/date.
+    async def delete_expired_messages(self, cutoff_date: str, cutoff_ts: int) -> int:
+        """Deletes messages before cutoff_date covered by a summary of the same group/date created before cutoff_ts.
 
+        Auto and manual summaries both count. Retention runs from the summary's created_at, so
+        backfilling an old date keeps its messages for another full retention period.
         A message counts as covered when its timestamp is at or before the summary's
         covered_until (created_at for summaries written before that column existed).
         Messages after the last covered point, e.g. a failed tail, are never auto-deleted.
@@ -1077,10 +1079,10 @@ class Database:
                    SELECT 1 FROM summaries s
                    WHERE s.biz_date = messages.biz_date
                      AND s.group_id = messages.group_id
-                     AND s.biz_period NOT LIKE 'manual_%'
+                     AND s.created_at < ?
                      AND messages.timestamp <= COALESCE(s.covered_until, s.created_at)
                )""",
-            (cutoff_date,),
+            (cutoff_date, cutoff_ts),
         )
         await self.conn.commit()
         return cursor.rowcount
@@ -1166,13 +1168,20 @@ class Database:
         return [{"sender_id": r[0], "sender_name": r[1], "count": r[2]} for r in rows]
 
     async def get_unsummarized_dates(self) -> list[dict]:
-        """Returns dates with messages and no auto summary, using date-level semantics."""
+        """Returns dates with unsummarized messages and their count.
+
+        Any auto summary on a date covers the whole date, as before. A manual summary only covers
+        its own group, so backfilling some groups leaves the rest listed and deletable.
+        Must match the predicate in delete_unsummarized_messages_by_dates.
+        """
         cursor = await self.conn.execute(
             """SELECT m.biz_date, COUNT(*) as msg_count
                FROM messages m
-               LEFT JOIN summaries s ON m.biz_date = s.biz_date
-                                      AND s.biz_period NOT LIKE 'manual_%'
-               WHERE s.id IS NULL
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM summaries s
+                   WHERE s.biz_date = m.biz_date
+                     AND (s.biz_period NOT LIKE 'manual_%' OR s.group_id = m.group_id)
+               )
                GROUP BY m.biz_date
                ORDER BY m.biz_date DESC"""
         )
@@ -1180,7 +1189,7 @@ class Database:
         return [{"biz_date": r[0], "msg_count": r[1]} for r in rows]
 
     async def delete_unsummarized_messages_by_dates(self, biz_dates: list[str]) -> int:
-        """Deletes date-level unsummarized messages, preserving any date with an auto summary."""
+        """Deletes the messages get_unsummarized_dates counts for these dates; summarized ones are kept."""
         if not biz_dates:
             return 0
 
@@ -1191,7 +1200,7 @@ class Database:
                  AND NOT EXISTS (
                      SELECT 1 FROM summaries s
                      WHERE s.biz_date = messages.biz_date
-                       AND s.biz_period NOT LIKE 'manual_%'
+                       AND (s.biz_period NOT LIKE 'manual_%' OR s.group_id = messages.group_id)
                  )""",
             tuple(biz_dates),
         )
@@ -1261,9 +1270,14 @@ class Database:
         return await cursor.fetchone() is not None
 
     async def get_last_summary_ts(self, group_id: int) -> int | None:
-        """Returns the creation timestamp of the most recent summary for a group."""
+        """Returns the newest message timestamp covered by any summary of a group, the incremental cursor.
+
+        Uses covered_until rather than created_at, so a backfill of an old date, which is created now
+        but covers old messages, does not skip today's messages; created_at is the fallback for rows
+        written before covered_until existed.
+        """
         cursor = await self.conn.execute(
-            "SELECT MAX(created_at) FROM summaries WHERE group_id = ?",
+            "SELECT MAX(COALESCE(covered_until, created_at)) FROM summaries WHERE group_id = ?",
             (group_id,),
         )
         row = await cursor.fetchone()
@@ -1456,17 +1470,21 @@ class Database:
                 result.append(full_summary)
         return result
 
-    async def delete_expired_summaries(self, cutoff_date: str) -> int:
-        """Deletes summaries older than cutoff_date, skipping favorited ones. Returns count deleted."""
+    async def delete_expired_summaries(self, cutoff_date: str, cutoff_ts: int) -> int:
+        """Deletes summaries dated before cutoff_date and created before cutoff_ts, skipping favorited ones.
+
+        The created_at check keeps a summary backfilled for an old date from being purged by the
+        cleanup at the end of the very run that generated it. Returns count deleted.
+        """
         cursor = await self.conn.execute(
-            """DELETE FROM summaries WHERE biz_date < ?
+            """DELETE FROM summaries WHERE biz_date < ? AND created_at < ?
                AND NOT EXISTS (
                    SELECT 1 FROM summary_favorites f
                    WHERE f.biz_date = summaries.biz_date
                    AND f.group_id = summaries.group_id
                    AND f.biz_period = summaries.biz_period
                )""",
-            (cutoff_date,),
+            (cutoff_date, cutoff_ts),
         )
         await self.conn.commit()
         return cursor.rowcount

@@ -155,6 +155,38 @@ def test_delete_all_unsummarized_dates_keeps_summarized_messages(tmp_path):
     assert kept == 1
 
 
+def test_manual_summary_counts_as_summarized_per_group(tmp_path):
+    """手动补跑只算补过的群：全部补完的日期不再列出；只补了部分群时，只列出和删除没补的群。"""
+    with _client(tmp_path) as (_, db):
+        asyncio.run(_insert_message(db, "2026-06-18", 1))
+        asyncio.run(_insert_message(db, "2026-06-17", 2))
+        asyncio.run(_insert_message(db, "2026-06-17", 3, group_id=-200))
+        asyncio.run(db.insert_summary("2026-06-18", -100, "群100", 1, "补跑", biz_period="manual_10:00:00"))
+        asyncio.run(db.insert_summary("2026-06-17", -100, "群100", 1, "补跑", biz_period="manual_10:00:00"))
+
+        dates = asyncio.run(db.get_unsummarized_dates())
+        deleted = asyncio.run(db.delete_unsummarized_messages_by_dates(["2026-06-18", "2026-06-17"]))
+        cursor = asyncio.run(db.conn.execute("SELECT message_id FROM messages ORDER BY message_id"))
+        remaining = [r[0] for r in asyncio.run(cursor.fetchall())]
+
+    assert dates == [{"biz_date": "2026-06-17", "msg_count": 1}]
+    assert deleted == 1
+    assert remaining == [1, 2]
+
+
+def test_backfill_of_old_date_does_not_move_incremental_cursor(tmp_path):
+    """补跑旧日期的摘要不推进增量游标，今天已到的消息下一次增量照常摘要。"""
+    with _client(tmp_path) as (_, db):
+        asyncio.run(db.insert_summary("2026-06-20", -100, "群100", 5, "增量", biz_period="10:00",
+                                      covered_until=1_800_000_100))
+        asyncio.run(db.insert_summary("2026-06-01", -100, "群100", 5, "补跑", biz_period="manual_12:00:00",
+                                      covered_until=1_798_000_000))
+        asyncio.run(db.conn.execute("UPDATE summaries SET created_at = ?", (1_800_000_500,)))
+        asyncio.run(db.conn.commit())
+
+        assert asyncio.run(db.get_last_summary_ts(-100)) == 1_800_000_100
+
+
 def test_delete_requires_login(tmp_path):
     """未登录用户不能调用删除接口。"""
     with _client(tmp_path) as (client, db):
