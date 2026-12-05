@@ -188,7 +188,7 @@ def test_overlong_notice_is_cut_for_telegram_but_kept_whole_on_alerts_page(env):
     _lose(bot, {GID: 10})
 
     assert len(pushes) == 1 and len(pushes[0]) <= VIDEO_NOTICE_MAX
-    assert pushes[0].endswith("（完整内容见告警页）")
+    assert pushes[0].endswith("（完整找回线索见群组页）")
     assert len(asyncio.run(db.get_alerts())[0]["message_text"]) > VIDEO_NOTICE_MAX
 
 

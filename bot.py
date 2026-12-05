@@ -946,6 +946,7 @@ class Bot:
 
     async def _load_video_lost_state(self, cursors: dict[int, int]) -> None:
         """First poll after start: restores unreachable marks, their poll cursors and undelivered notices."""
+        # ponytail: two separate reads; a DB error on the second leaves pending notices unloaded until the next restart.
         lost = await self._db.get_video_lost_groups()
         self._video_lost = {gid: since for gid, (since, _cursor) in lost.items()}
         for gid, (_since, cursor) in lost.items():
@@ -969,6 +970,8 @@ class Bot:
         Any other error counts, since a banned, deleted or kicked-from group may surface as different RPC errors.
         """
         error = f"{type(e).__name__}: {e}"[:300]
+        # ponytail: transport-level 429 (InvalidBufferError) and unrecognized 5xx RPCError still count; the push names
+        # the error, so such a false alarm is recognizable.
         if isinstance(e, (*_ACCOUNT_WIDE_ERRORS, FloodError)):
             logger.warning(f"Video poll failed {tag} cursor={cursor}: {error} (network/flood/account-wide, not counted)")
             return
@@ -987,6 +990,8 @@ class Bot:
             logger.info(f"Video archive switched off for {tag} during the read, not marking it unreachable")
             return
         # Notice recorded before the mark: a crash in between repeats the notice instead of losing it.
+        # ponytail: separate commits, not one transaction; a failed mark write after the notice leaves no mark, so no
+        # recovery notice follows. Accepted for a single-owner tool; one transaction would close it.
         await self._record_video_notice(gid, name, "群打不开了", await self._video_lost_text(gid, name, since, count, error))
         await self._db.set_group_video_lost(gid, since, cursor)
         self._video_lost[gid] = since
@@ -1005,6 +1010,8 @@ class Bot:
             gid, name, "群已恢复",
             f"✅ 视频存档群恢复访问：{name}（{gid}）\n{self._fmt_ts(since)} 起打不开，持续约 {duration}",
         )
+        # ponytail: the saved cursor is dropped on the first successful read; a restart before a backlog longer than
+        # VIDEO_POLL_LIMIT is drained re-baselines at the newest message and skips the rest.
         await self._db.set_group_video_lost(gid, None)
         del self._video_lost[gid]
         logger.info(f"Video group reachable again {tag}: unreachable since {since}, {seconds}s")
@@ -1041,7 +1048,7 @@ class Bot:
             group_id=gid, group_name=name, sender_id=None, sender_name="tg-lurker", keywords=keyword, message_text=text,
         )
         if len(text) > VIDEO_NOTICE_MAX:
-            text = text[: VIDEO_NOTICE_MAX - 20] + "\n…（完整内容见告警页）"
+            text = text[: VIDEO_NOTICE_MAX - 20] + "\n…（完整找回线索见群组页）"
         self._video_notices.append({"gid": gid, "text": text})
         await self._save_video_notices()
 
