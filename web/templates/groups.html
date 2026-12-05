@@ -175,6 +175,7 @@
                             <details class="alert-config"{% if video_saved_group_id == g.group_id %} open{% endif %}>
                                 <summary>
                                     视频存档：{% if g.video.enabled %}开启 · {{ g.video.times_raw or "全天" }}{% if g.video.times_raw %} 后 {{ g.video.window_minutes }} 分钟{% endif %} · ≤{{ g.video.max_mb }}MB{% else %}关闭{% endif %}
+                                    {% if g.video.enabled and g.video_lost_at %}<span class="badge badge-bad">打不开了 · {{ g.video_lost_at | timestamp_to_datetime }} 起</span>{% endif %}
                                 </summary>
                                 <form hx-post="/groups/{{ g.group_id }}/videos"
                                       hx-target="#group-row-{{ g.group_id }}"

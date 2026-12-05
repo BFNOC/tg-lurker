@@ -449,12 +449,13 @@ class Database:
         )
 
     async def _migrate_video_columns(self) -> None:
-        """Adds per-group video archive columns: toggle, time windows and size cap."""
+        """Adds per-group video archive columns: toggle, time windows, size cap, and since when the group is unreachable."""
         for column, ddl in (
             ("video_save_enabled", "INTEGER NOT NULL DEFAULT 0"),
             ("video_save_times", "TEXT DEFAULT NULL"),
             ("video_save_window_minutes", f"INTEGER NOT NULL DEFAULT {VIDEO_WINDOW_DEFAULT}"),
             ("video_save_max_mb", f"INTEGER NOT NULL DEFAULT {VIDEO_MAX_MB_DEFAULT}"),
+            ("video_lost_at", "INTEGER DEFAULT NULL"),
         ):
             await self._ensure_column(
                 "monitored_groups", column, f"ALTER TABLE monitored_groups ADD COLUMN {column} {ddl}"
@@ -2332,6 +2333,20 @@ class Database:
         )
         await self.conn.commit()
         return cursor.rowcount > 0
+
+    async def get_video_lost_groups(self) -> dict[int, int]:
+        """Video-archive groups the poller declared unreachable, mapped to the UTC epoch of their first failure."""
+        cursor = await self.conn.execute(
+            "SELECT group_id, video_lost_at FROM monitored_groups WHERE video_lost_at IS NOT NULL"
+        )
+        return {r[0]: r[1] for r in await cursor.fetchall()}
+
+    async def set_group_video_lost(self, group_id: int, lost_at: int | None) -> None:
+        """Marks a video-archive group unreachable since lost_at (UTC epoch), or clears the mark with None."""
+        await self.conn.execute(
+            "UPDATE monitored_groups SET video_lost_at = ? WHERE group_id = ?", (lost_at, group_id)
+        )
+        await self.conn.commit()
 
     async def is_video_archived(self, group_id: int, message_id: int) -> bool:
         """True if this video was already sent to Saved Messages (guards catch-up replays)."""

@@ -68,6 +68,8 @@ BIO_DAILY_FETCH_LIMIT = 40
 VIDEO_POLL_INTERVAL = 60
 VIDEO_POLL_LIMIT = 300  # Telethon pages by 100, so one request per tick unless a backlog builds up
 VIDEO_SEEN_MAX = 5000
+# 视频存档群连续这么多次补拉失败（网络类错误不算）就判定群打不开了：私聊推送一次、告警页记一条、群组页标出
+VIDEO_LOST_AFTER = 3
 
 # 换号后找回群：每个群每 7 天抓一次群简介、绑定频道、管理员，默认关
 REJOIN_ENABLED_SETTING = "rejoin_info_enabled"
@@ -147,6 +149,9 @@ class Bot:
         # Videos already scheduled by push or poll, insertion-ordered so the oldest is evicted first.
         self._video_seen: dict[tuple[int, int], asyncio.Task] = {}
         self._video_poll_task: asyncio.Task | None = None
+        self._video_poll_failures: dict[int, tuple[int, int]] = {}  # gid -> (consecutive counted failures, first at)
+        self._video_lost: dict[int, int] | None = None  # gid -> unreachable since (UTC epoch); loaded on first poll
+        self._video_notices: list[str] = []  # unreachable/recovered pushes not yet delivered, oldest first
         # ponytail: one fallback download at a time; parallelize if several protected groups queue up.
         self._video_download_lock = asyncio.Lock()
         # Concurrent forwards of a video burst all hit FLOOD_WAIT and exhaust Telethon's retries together.
@@ -877,30 +882,45 @@ class Bot:
         """Schedules videos newer than each group's poll cursor; only the poller advances its cursors.
 
         Pushed messages never move a cursor, so a delivered message can't hide a dropped video before it.
+        Each read also feeds the unreachable-group check (_video_poll_failed / _video_poll_succeeded).
         """
+        if self._video_lost is None:
+            self._video_lost = await self._db.get_video_lost_groups()
+            if self._video_lost:
+                logger.info(f"Video groups still marked unreachable from before restart: {self._video_lost}")
+        await self._flush_video_notices()
         names = {g["group_id"]: g["group_name"] for g in await self._db.get_active_groups()}
         enabled = {gid for gid, c in self._video_configs.items() if c["enabled"] and gid in names}
         for gid in set(cursors) - enabled:
             del cursors[gid]
+        for gid in set(self._video_poll_failures) - enabled:
+            del self._video_poll_failures[gid]
+        for gid in set(self._video_lost) - enabled:
+            # Archive switched off or group disabled: no longer watched, so the unreachable mark no longer applies.
+            await self._db.set_group_video_lost(gid, None)
+            del self._video_lost[gid]
+            logger.info(f"Video group {gid} no longer archived, cleared its unreachable mark")
         for gid in enabled:
             tag = f"group={names[gid]!r}({gid})"
             try:
-                if gid not in cursors:
+                if gid in cursors:
+                    messages = await self._client.get_messages(
+                        gid, min_id=cursors[gid], limit=VIDEO_POLL_LIMIT, reverse=True
+                    )
+                else:
+                    messages = []
                     latest = await self._client.get_messages(gid, limit=1)
                     if latest:
                         cursors[gid] = latest[0].id
                         logger.info(f"Video poll baseline {tag} msg={cursors[gid]}")
                     else:
                         logger.warning(f"Video poll baseline {tag}: history empty, retrying next tick")
-                    continue
-                messages = await self._client.get_messages(
-                    gid, min_id=cursors[gid], limit=VIDEO_POLL_LIMIT, reverse=True
-                )
             except FloodWaitError:
                 raise
             except Exception as e:
-                logger.warning(f"Video poll failed {tag} cursor={cursors.get(gid)}: {type(e).__name__}: {e}")
+                await self._video_poll_failed(gid, names[gid], tag, cursors.get(gid), e)
                 continue
+            await self._video_poll_succeeded(gid, names[gid], tag)
             if not messages:
                 continue
             cursors[gid] = messages[-1].id
@@ -915,6 +935,105 @@ class Bot:
                         f"Video found by poll before push {tag} msg={message.id} "
                         f"age={self._message_age(message):.1f}s"
                     )
+
+    async def _video_poll_failed(self, gid: int, name: str, tag: str, cursor: int | None, e: Exception) -> None:
+        """Counts a failed read; VIDEO_LOST_AFTER in a row declares the group unreachable.
+
+        Network, Telegram-side and account-wide errors say nothing about this group and are not counted. Any other
+        error counts, since a banned, deleted or kicked-from group may surface as different RPC errors.
+        """
+        error = f"{type(e).__name__}: {e}"[:300]
+        if isinstance(e, _ACCOUNT_WIDE_ERRORS):
+            logger.warning(f"Video poll failed {tag} cursor={cursor}: {error} (network/account-wide, not counted)")
+            return
+        count, since = self._video_poll_failures.get(gid, (0, int(time.time())))
+        count += 1
+        self._video_poll_failures[gid] = (count, since)
+        if gid in self._video_lost:
+            if str(count).rstrip("0") == "1":  # 1st, 10th, 100th...: keep the per-minute failure from flooding logs
+                logger.warning(f"Video poll still failing {tag} unreachable_since={self._video_lost[gid]} "
+                               f"failure#{count}: {error}")
+            return
+        logger.warning(f"Video poll failed {tag} cursor={cursor} ({count}/{VIDEO_LOST_AFTER}): {error}")
+        if count < VIDEO_LOST_AFTER:
+            return
+        await self._db.set_group_video_lost(gid, since)  # persisted first, so a restart does not notify again
+        self._video_lost[gid] = since
+        logger.warning(f"Video group unreachable {tag}: {count} failures since {since}, last {error}")
+        await self._record_video_notice(gid, name, "群打不开了", await self._video_lost_text(gid, name, since, count, error))
+
+    async def _video_poll_succeeded(self, gid: int, name: str, tag: str) -> None:
+        """Resets the failure count; a group marked unreachable is announced as recovered."""
+        self._video_poll_failures.pop(gid, None)
+        since = self._video_lost.get(gid)
+        if since is None:
+            return
+        await self._db.set_group_video_lost(gid, None)
+        del self._video_lost[gid]
+        seconds = max(0, int(time.time()) - since)
+        duration = f"{seconds // 3600} 小时 {seconds % 3600 // 60} 分钟" if seconds >= 3600 else f"{seconds // 60} 分钟"
+        logger.info(f"Video group reachable again {tag}: unreachable since {since}, {seconds}s")
+        await self._record_video_notice(
+            gid, name, "群已恢复",
+            f"✅ 视频存档群恢复访问：{name}（{gid}）\n{self._fmt_ts(since)} 起打不开，持续约 {duration}",
+        )
+
+    async def _video_lost_text(self, gid: int, name: str, since: int, count: int, error: str) -> str:
+        """Unreachable notice with the rejoin clues saved for this group (public link, manual links, weekly info)."""
+        lines = [
+            f"⚠️ 视频存档群打不开了：{name}（{gid}）",
+            f"从 {self._fmt_ts(since)} 起连续 {count} 次读取失败：{error}",
+            "可能是群被封、被解散，或本号被踢出",
+        ]
+        try:
+            row = next((r for r in await self._db.get_group_rejoin_rows() if r["group_id"] == gid), {})
+        except Exception as e:
+            logger.error(f"Video group {gid}: rejoin clues unavailable for notice: {type(e).__name__}: {e}")
+            return "\n".join(lines)
+        clues = [
+            ("公开链接", f"https://t.me/{row['public_username']}" if row.get("public_username") else ""),
+            ("手动链接", row.get("manual_links")),
+            ("绑定频道", row.get("linked_chat")),
+            ("简介链接", row.get("about_links")),
+            ("管理员", row.get("admins")),
+        ]
+        found = [f"{label}：{value}" for label, value in clues if value]
+        lines += ["找回线索（每周留底）：", *found] if found else ["没有留底的找回线索"]
+        return "\n".join(lines)
+
+    async def _record_video_notice(self, gid: int, name: str, keyword: str, text: str) -> None:
+        """Records an unreachable/recovered notice on the alerts page, then pushes it to the owner."""
+        try:
+            await self._db.insert_alert(
+                group_id=gid, group_name=name, sender_id=None, sender_name="tg-lurker",
+                keywords=keyword, message_text=text,
+            )
+        except Exception as e:
+            logger.error(f"Video group {gid} {keyword}: alert record failed: {type(e).__name__}: {e}")
+        self._video_notices.append(text)
+        await self._flush_video_notices()
+
+    async def _flush_video_notices(self) -> None:
+        """Pushes pending notices in order; on failure keeps the rest for the next poll tick."""
+        # ponytail: pending pushes live in memory; a restart before delivery leaves only the alerts-page record.
+        while self._video_notices:
+            if not self._alert_callback:
+                logger.warning(f"Video group notices not pushed, no push channel: {len(self._video_notices)} dropped")
+                self._video_notices.clear()
+                return
+            first_line = self._video_notices[0].split("\n", 1)[0]
+            try:
+                await self._alert_callback(self._video_notices[0])
+            except Exception as e:
+                logger.error(f"Video group notice push failed ({len(self._video_notices)} pending, retry next poll) "
+                             f"{first_line!r}: {type(e).__name__}: {e}")
+                return
+            self._video_notices.pop(0)
+            logger.info(f"Video group notice pushed: {first_line!r}")
+
+    def _fmt_ts(self, ts: int) -> str:
+        """UTC epoch as local month-day hour:minute for owner-facing text."""
+        return datetime.fromtimestamp(ts, self._tz).strftime("%m-%d %H:%M")
 
     def _video_skip_reason(self, message, cfg: dict) -> str | None:
         """Returns why a video should not be archived, or None to archive it."""

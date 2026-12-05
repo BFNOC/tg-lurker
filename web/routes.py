@@ -400,8 +400,10 @@ async def _groups_template_context(request: Request) -> dict:
     latest_tasks = await db.get_latest_group_summary_tasks()
     alert_configs = await db.get_group_alert_configs()
     video_configs = await db.get_group_video_configs()
+    video_lost = await db.get_video_lost_groups()
     rejoin_rows = {r["group_id"]: r for r in await db.get_group_rejoin_rows()}
     for group in groups:
+        group["video_lost_at"] = video_lost.get(group["group_id"])
         group["rejoin"] = rejoin_rows.get(group["group_id"], {})
         group["alert"] = alert_configs.get(
             group["group_id"], {"keywords_raw": "", "cooldown_seconds": 0, "members_enabled": False}
