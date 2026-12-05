@@ -863,6 +863,12 @@ class Bot:
                 logger.warning(f"Video poll FloodWait {e.seconds}s, pausing poll")
                 await asyncio.sleep(max(e.seconds, VIDEO_POLL_INTERVAL))
                 continue
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise  # stop() is cancelling the worker
+                # Telethon cancels in-flight requests when it disconnects without an error; keep polling.
+                logger.warning("Video poll request cancelled by disconnect, retrying next tick")
             except Exception as e:
                 logger.exception(f"Video poll crashed: {type(e).__name__}: {e}")
             await asyncio.sleep(VIDEO_POLL_INTERVAL)
